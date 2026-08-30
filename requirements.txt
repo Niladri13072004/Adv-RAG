@@ -1,4 +1,4 @@
-gradio
+gradio==5.38.0
 python-dotenv
 openai
 langchain-community
