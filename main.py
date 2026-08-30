@@ -1,4 +1,3 @@
-from streamlit.proto import openmetrics_data_model_pb2
 import traceback
 import gradio as gr
 from langchain_huggingface import HuggingFaceEmbeddings
