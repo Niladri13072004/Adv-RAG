@@ -50,15 +50,6 @@ ENABLE_CONTEXT_COMPRESSION = True
 ENABLE_HUMAN_CLARIFICATION = False
 ENABLE_ANSWER_VERIFICATION = True
 
-judge_client = OpenAI(
-    base_url="https://openrouter.ai/api/v1",
-    api_key=os.getenv("OPENROUTER_API_KEY"),
-    default_headers={
-        "HTTP-Referer": "http://localhost:7860",
-        "X-OpenRouter-Title": "Knowledge Worker Judge",
-    },
-)
-
 judge_llm = ChatOllama(
     model="lukaspetrik/gemma3-tools:4b",
     temperature=0
@@ -69,10 +60,36 @@ local_llm = ChatOllama(
     temperature=0
 )
 
-client = OpenAI(
-    api_key=os.getenv("OPENROUTER_API_KEY"),
-    base_url="https://openrouter.ai/api/v1"
-)
+client = None
+groq_client = None
+gemini_client = None
+
+def get_openrouter_client():
+    global client
+    if client is None:
+        if not OPENROUTER_API_KEY:
+            raise RuntimeError("OPENROUTER_API_KEY is not configured")
+        client = OpenAI(
+            api_key=OPENROUTER_API_KEY,
+            base_url="https://openrouter.ai/api/v1"
+        )
+    return client
+
+def get_groq_client():
+    global groq_client
+    if groq_client is None:
+        if not GROQ_API_KEY:
+            raise RuntimeError("GROQ_API_KEY is not configured")
+        groq_client = Groq(api_key=GROQ_API_KEY)
+    return groq_client
+
+def get_gemini_client():
+    global gemini_client
+    if gemini_client is None:
+        if not GEMINI_API_KEY:
+            raise RuntimeError("GEMINI_API_KEY is not configured")
+        gemini_client = genai.Client(api_key=GEMINI_API_KEY)
+    return gemini_client
 
 @dataclass(frozen=True)
 class ModelConfig:
@@ -213,7 +230,7 @@ def _call_ollama(model, prompt, temperature=0.0):
 
 def _call_groq(model: str,prompt: str,temperature: float = 0.0) -> str:
 
-    response = groq_client.chat.completions.create(
+    response = get_groq_client().chat.completions.create(
 
         model=model,
 
@@ -237,7 +254,7 @@ def _call_groq(model: str,prompt: str,temperature: float = 0.0) -> str:
     return content.strip()
 
 def _call_openrouter(model: str, prompt: str, temperature: float = 0.0) -> str:
-    response = client.chat.completions.create(
+    response = get_openrouter_client().chat.completions.create(
         model=model,
         messages=[{"role": "user", "content": prompt}],
         temperature=temperature,
@@ -252,20 +269,12 @@ def _call_openrouter(model: str, prompt: str, temperature: float = 0.0) -> str:
 from google import genai
 from google.genai import types
 
-groq_client = Groq(
-    api_key=GROQ_API_KEY
-)
-
-gemini_client = genai.Client(
-    api_key=GEMINI_API_KEY
-)
-
 def _call_gemini(model, prompt, temperature=0.0):
 
     if not model.startswith("models/"):
         model = f"models/{model}"
 
-    response = gemini_client.models.generate_content(
+    response = get_gemini_client().models.generate_content(
         model=model,
         contents=prompt,
         config=types.GenerateContentConfig(
