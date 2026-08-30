@@ -759,9 +759,15 @@ splitter = MarkdownTextSplitter(
     chunk_overlap=CHUNK_OVERLAP
 )
 
-embedding = HuggingFaceEmbeddings(
-        model_name="BAAI/bge-small-en-v1.5"
-    )
+embedding = None
+
+def get_embedding():
+    global embedding
+    if embedding is None:
+        embedding = HuggingFaceEmbeddings(
+            model_name="BAAI/bge-small-en-v1.5"
+        )
+    return embedding
 
 def rewrite_chunk(text):
 
@@ -918,7 +924,7 @@ def process_document(files):
 
         vectordb = Chroma.from_documents(
             documents=chunks,
-            embedding=embedding,
+            embedding=get_embedding(),
         )
 
         knowledge_bases["default"] = vectordb
@@ -1181,13 +1187,18 @@ def reciprocal_rank_fusion(vector_docs,bm25_docs,k=60):
         for item in ranked
     ]
 
-reranker = CrossEncoder(
-    "cross-encoder/ms-marco-MiniLM-L-6-v2"
-)
+reranker = None
 
 def rerank_documents(query, docs, top_k=3):
+    global reranker
+
     if not docs:
         return []
+
+    if reranker is None:
+        reranker = CrossEncoder(
+            "cross-encoder/ms-marco-MiniLM-L-6-v2"
+        )
     
     pairs = [
         (query, doc.page_content)
