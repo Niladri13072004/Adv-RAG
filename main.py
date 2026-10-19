@@ -1,55 +1,109 @@
+<<<<<<< HEAD
+=======
+from chromadb.utils.embedding_functions import instructor_embedding_function
+import copy
+import json
+import os
+import re
+import shutil
+import time
+>>>>>>> 89fc3a2 (Improve RAG pipeline)
 import traceback
+import csv
+import math
+from datetime import datetime, timezone
+from dataclasses import dataclass
+from functools import lru_cache
+from typing import Literal
+from dotenv import load_dotenv
 import gradio as gr
-from langchain_huggingface import HuggingFaceEmbeddings
-from langchain_community.document_loaders import PyPDFLoader
-from langchain_text_splitters import MarkdownTextSplitter
-from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_chroma import Chroma
-from langchain_ollama import ChatOllama
-from langchain_community.document_loaders import Docx2txtLoader
+from langchain_community.document_loaders import Docx2txtLoader, PyPDFLoader
+from langchain_google_genai import GoogleGenerativeAIEmbeddings
+from langchain_text_splitters import MarkdownTextSplitter
+from openai import OpenAI
 from rank_bm25 import BM25Okapi
 from sentence_transformers import CrossEncoder
-import plotly.express as px
-import os
-import json
-import re
-from dotenv import load_dotenv
-from openai import OpenAI
-import traceback
-import math
+from src.config import GEMINI_API_KEY, OPENROUTER_API_KEY
+import requests
 import time
-import shutil
-from dataclasses import dataclass
-from typing import Literal
-import random
-from groq import Groq
-from functools import lru_cache
-from src.config import OPENROUTER_API_KEY
-from src.config import GEMINI_API_KEY
-from src.config import HF_TOKEN
-from src.config import GROQ_API_KEY
+
+# ============================================================
+# PERPLEXITY DECIDER CONFIGURATION
+# ============================================================
+
+DECIDER_ENABLED = True
+
+DECIDER_MODEL = "perplexity/pplx-decider-flash-v1.2"
+
+DECIDER_API_URL = (
+    "https://openrouter.ai/api/alpha/decisions"
+)
+
+DECIDER_TIMEOUT = 30
+
+# Initial threshold for decomposition.
+# Tune this against your labelled benchmark dataset.
+DECIDER_DECOMPOSITION_THRESHOLD = 0.80
+
+# These fields define the expected output schema.
+VALID_QUESTION_SOURCES = {
+    "GENERAL",
+    "DOCUMENT",
+}
+
+VALID_QUERY_TYPES = {
+    "factual",
+    "definition",
+    "concept",
+    "numerical",
+    "spanning",
+    "holistic",
+    "reasoning",
+}
+
+VALID_INTENTS = {
+    "fact_lookup",
+    "explanation",
+    "comparison",
+    "calculation",
+    "summarization",
+    "procedure",
+    "recommendation",
+    "analysis",
+    "other",
+}
 
 parent_docs = {}
 chat_history = []
 pending_clarification = None
 conversation_summary = ""
+knowledge_bases = {}
+vectordb = None
+retriever = None
+bm25 = None
+all_chunks = None
+#========================================
+# FEATURE FLAGS
+# ============================================================
 
-MODEL_NAME = "openai/gpt-oss-20b:free"
-
-ENABLE_REWRITING = True
-ENABLE_SELF_REFLECTION = True
+ENABLE_REWRITING = False          # Set True only if you want every chunk LLM-rewritten on upload
 ENABLE_QUERY_REWRITE = True
-ENABLE_SELF_CORRECTION = False
 ENABLE_GENERAL_ROUTING = True
-is_subquestion = False
+ENABLE_SUBQUESTION_DECOMPOSITION = True
 
-ENABLE_MULTI_QUERY = False
+ENABLE_MULTI_QUERY = True
 ENABLE_RERANKING = True
 ENABLE_PARENT_RETRIEVAL = True
 ENABLE_CONTEXT_COMPRESSION = True
 ENABLE_HUMAN_CLARIFICATION = False
+
+ENABLE_SELF_EVALUATION = True
+ENABLE_SELF_REFLECTION = True
+ENABLE_SELF_CORRECTION = True
 ENABLE_ANSWER_VERIFICATION = True
 
+<<<<<<< HEAD
 judge_llm = ChatOllama(
     model="lukaspetrik/gemma3-tools:4b",
     temperature=0
@@ -90,201 +144,561 @@ def get_gemini_client():
             raise RuntimeError("GEMINI_API_KEY is not configured")
         gemini_client = genai.Client(api_key=GEMINI_API_KEY)
     return gemini_client
+=======
+# Runtime result, not a feature-enable flag.
+# Your subquestion-detection logic should determine this value.
+is_subquestion = False
+
+# ============================================================
+# MODEL CONFIGURATION
+# ============================================================
+>>>>>>> 89fc3a2 (Improve RAG pipeline)
 
 @dataclass(frozen=True)
 class ModelConfig:
-    provider: Literal["gemini", "ollama", "openrouter","groq"]
+    provider: Literal["gemini", "ollama", "openrouter", "groq"]
     model: str
     temperature: float = 0.0
 
+# ============================================================
+# FINALIZED TASK-TO-MODEL ROUTING
+#
+# Step 1  : General routing
+# Step 2  : Query rewriting
+# Step 3  : Conversation summary
+# Step 4  : Multi-query generation
+# Step 5  : Subquestion detection
+# Step 6  : Answer generation
+# Step 7  : Context compression
+# Step 8  : Self-evaluation
+# Step 9  : Self-reflection
+# Step 10 : Answer verification
+# Step 11 : Self-correction
+# Step 12 : LLM judge
+# ============================================================
+
 TASK_MODELS = {
-    "routing": ModelConfig("gemini", "gemini-3.1-flash-lite"),
-    "query_rewrite": ModelConfig("gemini", "gemini-3.1-flash-lite"),
-    "conversation_summary": ModelConfig("gemini", "gemini-2.5-flash-lite"),
 
-    "multi_query": ModelConfig("gemini", "gemini-2.5-flash"),
+    # Step 1
+    "routing": ModelConfig(
+        "openrouter",
+        "qwen/qwen3.7-flash",
+    ),
 
-    "answer_generation": ModelConfig( "gemini","gemini-3.5-flash"),
-    "self_correction": ModelConfig("gemini","gemini-3.1-flash-lite"),
+    # Step 2
+    "query_rewrite": ModelConfig(
+        "openrouter",
+        "qwen/qwen3.7-flash",
+    ),
 
-    "context_compression": ModelConfig("ollama","lukaspetrik/gemma3-tools:4b"),
-    "self_evaluation": ModelConfig("groq","openai/gpt-oss-120b"),
-    "verification": ModelConfig("gemini","gemini-3.1-flash-lite"),
-    "llm_judge": ModelConfig("groq","qwen/qwen3-32b"),
+    # Step 3
+    "conversation_summary": ModelConfig(
+        "openrouter",
+        "qwen/qwen3.7-flash",
+    ),
+
+    # Step 4
+    "multi_query": ModelConfig(
+        "openrouter",
+        "deepseek/deepseek-v4.1-flash",
+    ),
+
+    # Step 5
+    "subquestion_detection": ModelConfig(
+        "openrouter",
+        "qwen/qwen3.7-flash",
+    ),
+
+    # Step 6
+    "answer_generation": ModelConfig(
+        "openrouter",
+        "openai/gpt-6-luna",
+    ),
+
+    # Step 7
+    "context_compression": ModelConfig(
+        "openrouter",
+        "qwen/qwen3.7-flash",
+    ),
+
+    # Step 8
+    "self_evaluation": ModelConfig(
+        "openrouter",
+        "anthropic/claude-haiku-5.5",
+    ),
+
+    # Step 9
+    "self_reflection": ModelConfig(
+        "openrouter",
+        "anthropic/claude-haiku-5.5",
+    ),
+
+    # Step 10
+    "verification": ModelConfig(
+        "openrouter",
+        "xiaomi/mimo-v2.6-flash",
+    ),
+
+    # Step 11
+    "self_correction": ModelConfig(
+        "openrouter",
+        "deepseek/deepseek-v4.1-flash-1017",
+    ),
+
+    # Step 12
+    "llm_judge": ModelConfig(
+        "openrouter",
+        "deepseek/deepseek-v4.1-flash",
+    ),
 }
+# ============================================================
+# FALLBACK CONFIGURATION
+# ============================================================
+
+FALLBACK_MODEL = ModelConfig(
+    provider="openrouter",
+    model="nvidia/nemotron-3.5-super-vl:free",
+    temperature=0.0,
+)
 
 TASK_FALLBACKS = {
-
-    "routing": [
-        ModelConfig(
-            "openrouter",
-            "openai/gpt-oss-20b:free"
-        )
-    ],
-
-    "query_rewrite": [
-        ModelConfig(
-            "openrouter",
-            "openai/gpt-oss-20b:free"
-        )
-    ],
-
-    "conversation_summary": [
-        ModelConfig(
-            "openrouter",
-            "openai/gpt-oss-20b:free"
-        )
-    ],
-
-    "multi_query": [
-        ModelConfig(
-            "groq",
-            "llama-3.3-70b-versatile"
-        ),
-        ModelConfig(
-            "openrouter",
-            "openai/gpt-oss-20b:free"
-        )
-    ],
-
-    "answer_generation": [
-        ModelConfig(
-            "groq",
-            "llama-3.3-70b-versatile"
-        ),
-        ModelConfig(
-            "openrouter",
-            "openai/gpt-oss-20b:free"
-        )
-    ],
-
-    "self_correction": [
-        ModelConfig(
-            "groq",
-            "llama-3.3-70b-versatile"
-        ),
-        ModelConfig(
-            "openrouter",
-            "openai/gpt-oss-20b:free"
-        )
-    ],
-
-    "context_compression": [
-        ModelConfig(
-            "groq",
-            "llama-3.3-70b-versatile"
-        )
-    ],
-
-    "self_evaluation": [
-        ModelConfig(
-            "groq",
-            "openai/gpt-oss-120b"
-        ),
-        ModelConfig(
-            "openrouter",
-            "openai/gpt-oss-20b:free"
-        )
-    ],
-
-    "verification": [
-        ModelConfig(
-            "groq",
-            "llama-3.3-70b-versatile"
-        ),
-        ModelConfig(
-            "openrouter",
-            "openai/gpt-oss-20b:free"
-        )
-    ],
-
-    "llm_judge": [
-        ModelConfig(
-            "groq",
-            "qwen/qwen3-32b"
-        ),
-        ModelConfig(
-            "openrouter",
-            "openai/gpt-oss-20b:free"
-        )
-    ]
+    task: [FALLBACK_MODEL]
+    for task in TASK_MODELS
 }
 
-OLLAMA_CLIENTS = {}
-def _call_ollama(model, prompt, temperature=0.0):
+load_dotenv()
+client = OpenAI(
+    api_key=OPENROUTER_API_KEY or os.getenv("OPENROUTER_API_KEY"),
+    base_url="https://openrouter.ai/api/v1",
+)
 
-    if model not in OLLAMA_CLIENTS:
+# ============================================================
+# OPENROUTER REAL-TIME COST TRACKING
+# ============================================================
 
-        OLLAMA_CLIENTS[model] = ChatOllama(
-            model=model,
-            temperature=temperature
+cost_audit_log = []
+
+def record_decision_cost(
+    task,
+    model,
+    result,
+    latency=None,
+    ):
+    """
+    Record a successful Decisions API request in the existing
+    cost audit so it appears in both CSV files.
+    """
+
+    usage = result.get("usage", {})
+
+    if not isinstance(usage, dict):
+        usage = {}
+
+    # Support both Decisions API and Chat Completions field names.
+    prompt_tokens = usage.get("prompt_tokens")
+    if prompt_tokens is None:
+        prompt_tokens = usage.get("input_tokens")
+
+    completion_tokens = usage.get("completion_tokens")
+    if completion_tokens is None:
+        completion_tokens = usage.get("output_tokens")
+
+    total_tokens = usage.get("total_tokens")
+
+    # Derive the total if the API did not report it.
+    if (
+        total_tokens is None
+        and prompt_tokens is not None
+        and completion_tokens is not None
+    ):
+        total_tokens = prompt_tokens + completion_tokens
+
+    # Prefer the actual cost reported by OpenRouter.
+    raw_cost = usage.get("cost")
+
+    if raw_cost is None:
+        raw_cost = result.get("cost")
+
+    try:
+        actual_cost = (
+            float(raw_cost)
+            if raw_cost is not None
+            else None
         )
+    except (TypeError, ValueError):
+        actual_cost = None
 
-    start = time.time()
+    entry = {
+        "Timestamp UTC": datetime.now(timezone.utc).isoformat(),
+        "Task": task,
+        "Attempt": "primary",
+        "Configured Model": model,
+        "Actual Model": result.get("model") or model,
+        "Provider": result.get("provider") or "openrouter",
+        "Prompt Tokens": prompt_tokens,
+        "Completion Tokens": completion_tokens,
+        "Total Tokens": total_tokens,
+        "Cost (USD)": actual_cost,
+        "Cost Available": actual_cost is not None,
+        "Request ID": result.get("id"),
+    }
 
-    response = OLLAMA_CLIENTS[model].invoke(prompt)
+    cost_audit_log.append(entry)
 
-    print(f"OLLAMA RAW INFERENCE: {time.time() - start:.2f} sec")
-
-    return response.content.strip()
-
-def _call_groq(model: str,prompt: str,temperature: float = 0.0) -> str:
-
-    response = get_groq_client().chat.completions.create(
-
-        model=model,
-
-        messages=[
-            {
-                "role": "user",
-                "content": prompt
-            }
-        ],
-
-        temperature=temperature,
+    print(
+        f"[COST] Task={task} | "
+        f"Model={entry['Actual Model']} | "
+        f"Input Tokens={prompt_tokens if prompt_tokens is not None else 'unknown'} | "
+        f"Output Tokens={completion_tokens if completion_tokens is not None else 'unknown'} | "
+        f"Total Tokens={total_tokens if total_tokens is not None else 'unknown'} | "
+        f"Cost={'$' + format(actual_cost, '.8f') if actual_cost is not None else 'unavailable'}"
     )
 
-    content = response.choices[0].message.content
+    # Regenerate both CSV files.
+    export_cost_audit()
 
-    if not content:
-        raise ValueError(
-            "Groq returned empty content"
-        )
+COST_TRACE_FILE = "openrouter_per_llm_cost_trace.csv"
+COST_SUMMARY_FILE = "openrouter_per_llm_cost_summary.csv"
 
-    return content.strip()
+<<<<<<< HEAD
+    response = get_groq_client().chat.completions.create(
+=======
+def _to_dict(obj):
+    """Convert SDK response objects into dictionaries safely."""
+    if isinstance(obj, dict):
+        return obj
+>>>>>>> 89fc3a2 (Improve RAG pipeline)
 
+    if hasattr(obj, "model_dump"):
+        return obj.model_dump()
+
+    if hasattr(obj, "to_dict"):
+        return obj.to_dict()
+
+    return {}
+
+def export_cost_audit():
+    """Export per-call usage and aggregate costs by actual model."""
+
+    trace_fields = [
+        "Timestamp UTC",
+        "Task",
+        "Attempt",
+        "Configured Model",
+        "Actual Model",
+        "Provider",
+        "Prompt Tokens",
+        "Completion Tokens",
+        "Total Tokens",
+        "Cost (USD)",
+        "Cost Available",
+        "Request ID",
+    ]
+
+    # Detailed trace: one row per successful API response.
+    with open(
+        COST_TRACE_FILE, "w", newline="", encoding="utf-8"
+    ) as f:
+        writer = csv.DictWriter(f, fieldnames=trace_fields)
+        writer.writeheader()
+        writer.writerows(cost_audit_log)
+
+    # Aggregate trace by the model that actually served each request.
+    summary = {}
+
+    for entry in cost_audit_log:
+        model = entry["Actual Model"] or entry["Configured Model"]
+
+        if model not in summary:
+            summary[model] = {
+                "Model": model,
+                "Calls": 0,
+                "Prompt Tokens": 0,
+                "Completion Tokens": 0,
+                "Total Tokens": 0,
+                "Known Cost (USD)": 0.0,
+                "Calls With Known Cost": 0,
+                "Calls With Missing Cost": 0,
+            }
+
+        row = summary[model]
+        row["Calls"] += 1
+
+        for field in (
+            "Prompt Tokens",
+            "Completion Tokens",
+            "Total Tokens",
+        ):
+            row[field] += entry[field] or 0
+
+        cost = entry["Cost (USD)"]
+
+        if cost is not None:
+            row["Known Cost (USD)"] += cost
+            row["Calls With Known Cost"] += 1
+        else:
+            row["Calls With Missing Cost"] += 1
+
+    summary_fields = [
+        "Model",
+        "Calls",
+        "Prompt Tokens",
+        "Completion Tokens",
+        "Total Tokens",
+        "Known Cost (USD)",
+        "Calls With Known Cost",
+        "Calls With Missing Cost",
+    ]
+
+    with open(
+        COST_SUMMARY_FILE, "w", newline="", encoding="utf-8"
+    ) as f:
+        writer = csv.DictWriter(f, fieldnames=summary_fields)
+        writer.writeheader()
+        writer.writerows(summary.values())
+
+    known_costs = [
+        entry["Cost (USD)"]
+        for entry in cost_audit_log
+        if entry["Cost (USD)"] is not None
+    ]
+
+    print("\n========== COST AUDIT ==========")
+    print(f"Successful API calls: {len(cost_audit_log)}")
+    print(f"Calls with reported cost: {len(known_costs)}")
+    print(f"Calls missing cost data: {len(cost_audit_log) - len(known_costs)}")
+    print(f"Known cumulative cost: ${sum(known_costs):.8f}")
+    print(f"Detailed trace: {COST_TRACE_FILE}")
+    print(f"Model summary: {COST_SUMMARY_FILE}")
+    print("================================")
+
+def _call_openrouter(
+    model: str,
+    prompt: str,
+    temperature: float = 0.0,
+    task: str = "unknown",
+    attempt: str = "primary",) -> str:
+
+    request_extra_body = {
+    "usage": {"include": True}
+    }
+
+    # Pin DeepSeek V4.1 Flash to Decart
+    if model == "deepseek/deepseek-v4.1-flash":
+        request_extra_body["provider"] = {
+            "order": ["open-inference"],
+            "allow_fallbacks": False
+    }
+    if model == "deepseek/deepseek-v4.1-flash-1017":
+        request_extra_body["provider"] = {
+            "order": ["deepinfra"],
+            "allow_fallbacks": False
+    }
+
+<<<<<<< HEAD
 def _call_openrouter(model: str, prompt: str, temperature: float = 0.0) -> str:
     response = get_openrouter_client().chat.completions.create(
         model=model,
         messages=[{"role": "user", "content": prompt}],
         temperature=temperature,
+=======
+    response = client.chat.completions.create(
+    model=model,
+    messages=[
+        {"role": "user", "content": prompt}
+    ],
+    temperature=temperature,
+    extra_body=request_extra_body,
+>>>>>>> 89fc3a2 (Improve RAG pipeline)
     )
 
+    # Read the raw SDK response, including OpenRouter-specific
+    # usage metadata when it is available.
+    payload = _to_dict(response)
+    usage = _to_dict(payload.get("usage"))
+
+    prompt_tokens = usage.get("prompt_tokens")
+    completion_tokens = usage.get("completion_tokens")
+    total_tokens = usage.get("total_tokens")
+
+    if total_tokens is None:
+        if prompt_tokens is not None and completion_tokens is not None:
+            total_tokens = prompt_tokens + completion_tokens
+
+    raw_cost = usage.get("cost")
+
+    try:
+        actual_cost = float(raw_cost) if raw_cost is not None else None
+    except (TypeError, ValueError):
+        actual_cost = None
+
+    # Record usage even if the response has empty content.
+    entry = {
+        "Timestamp UTC": datetime.now(timezone.utc).isoformat(),
+        "Task": task,
+        "Attempt": attempt,
+        "Configured Model": model,
+        "Actual Model": payload.get("model") or model,
+        "Provider": payload.get("provider"),
+        "Prompt Tokens": prompt_tokens,
+        "Completion Tokens": completion_tokens,
+        "Total Tokens": total_tokens,
+        "Cost (USD)": actual_cost,
+        "Cost Available": actual_cost is not None,
+        "Request ID": payload.get("id"),
+    }
+
+    cost_audit_log.append(entry)
+
+    print(
+        f"[COST] Task={task} | "
+        f"Attempt={attempt} | "
+        f"Model={entry['Actual Model']} | "
+        f"Tokens={total_tokens if total_tokens is not None else 'unknown'} | "
+        f"Cost={'$' + format(actual_cost, '.8f') if actual_cost is not None else 'unavailable'}"
+    )
+
+    # Save immediately so the trace survives an interrupted evaluation.
+    export_cost_audit()
+
     content = response.choices[0].message.content
+
     if not content:
         raise ValueError("OpenRouter returned empty content")
 
     return content.strip()
 
-from google import genai
-from google.genai import types
+def call_decider(state, questions, task_name="decision"):
+    """
+    Send a structured decision request to Perplexity Decider
+    through OpenRouter.
 
+<<<<<<< HEAD
 def _call_gemini(model, prompt, temperature=0.0):
+=======
+    Parameters
+    ----------
+    state:
+        Content the model must evaluate.
 
-    if not model.startswith("models/"):
-        model = f"models/{model}"
+    questions:
+        Dictionary of typed decision questions.
 
+    task_name:
+        Name used for diagnostic logging.
+>>>>>>> 89fc3a2 (Improve RAG pipeline)
+
+    Returns
+    -------
+    dict:
+        Parsed JSON response from OpenRouter.
+    """
+
+<<<<<<< HEAD
     response = get_gemini_client().models.generate_content(
         model=model,
         contents=prompt,
         config=types.GenerateContentConfig(
             temperature=temperature
+=======
+    api_key = os.environ.get("OPENROUTER_API_KEY")
+
+    if not api_key:
+        raise RuntimeError(
+            "OPENROUTER_API_KEY environment variable is missing."
+>>>>>>> 89fc3a2 (Improve RAG pipeline)
         )
+
+    payload = {
+        "model": DECIDER_MODEL,
+        "state": state,
+        "questions": questions,
+    }
+
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+
+    start_time = time.perf_counter()
+
+    try:
+        response = requests.post(
+            DECIDER_API_URL,
+            headers=headers,
+            json=payload,
+            timeout=DECIDER_TIMEOUT,
+        )
+
+        response.raise_for_status()
+        result = response.json()
+
+    except requests.RequestException as exc:
+        raise RuntimeError(
+            f"Decider API request failed: {exc}"
+        ) from exc
+
+    except ValueError as exc:
+        raise RuntimeError(
+            "Decider returned an invalid JSON response."
+        ) from exc
+
+    latency = time.perf_counter() - start_time
+
+    # Standard response structure.
+    answers = result.get("answers")
+    
+    record_decision_cost(
+        task=task_name,
+        model=DECIDER_MODEL,
+        result=result,
+        latency=latency,
     )
 
-    return response.text.strip()
+    # Allow for an additional wrapper if returned by an intermediary.
+    if not isinstance(answers, dict):
+        nested = result.get("data", {})
+        if isinstance(nested, dict):
+            answers = nested.get("answers")
+
+    if not isinstance(answers, dict):
+        raise RuntimeError(
+            "Decider response did not contain a valid 'answers' object. "
+            f"Response keys: {list(result.keys())}"
+        )
+
+    # Extract usage information when the API provides it.
+    usage = result.get("usage", {})
+
+    if not isinstance(usage, dict):
+        usage = {}
+
+    reported_cost = usage.get("cost", result.get("cost"))
+
+    print("\n" + "=" * 55)
+    print("TASK      :", task_name)
+    print("MODEL     :", DECIDER_MODEL)
+    print(f"LATENCY   : {latency:.3f} seconds")
+
+    if reported_cost is not None:
+        print(f"COST      : ${float(reported_cost):.8f}")
+    else:
+        print("COST      : Not reported in response")
+
+    print("=" * 55)
+
+    return {
+        "answers": answers,
+        "usage": usage,
+        "latency": latency,
+        "cost": reported_cost,
+        "raw_response": result,
+    }
 
 def call_llm(task: str, prompt: str) -> str:
+
+    if task not in TASK_MODELS:
+        raise ValueError(f"Unknown LLM task: {task}")
 
     config = TASK_MODELS[task]
     fallback_chain = TASK_FALLBACKS.get(task, [])
@@ -297,102 +711,64 @@ def call_llm(task: str, prompt: str) -> str:
 
     last_error = None
 
-    # ==========================
-    # Try Primary Model First
-    # ==========================
+    # ==========================================
+    # 1. Try the Primary Model
+    # ==========================================
     try:
-
-        if config.provider == "gemini":
-            return _call_gemini(
-                config.model,
-                prompt,
-                config.temperature
-            )
-
-        elif config.provider == "groq":
-            return _call_groq(
-                config.model,
-                prompt,
-                config.temperature
-            )
-
-        elif config.provider == "ollama":
-            return _call_ollama(
-                config.model,
-                prompt,
-                config.temperature
-            )
-
-        else:
-            return _call_openrouter(
-                config.model,
-                prompt,
-                config.temperature
-            )
+        return _call_openrouter(
+            config.model,
+            prompt,
+            config.temperature,
+            task = task,
+            attempt = "primary",
+        )
 
     except Exception as e:
-
         last_error = e
+        print(f"Primary model failed for task '{task}': {e}")
 
-        print(f"{task} failed: {e}")
-
-    # ==========================
-    # Try Fallback Chain
-    # ==========================
+    # ==========================================
+    # 2. Try OpenRouter Free Model as Fallback
+    # ==========================================
     for fallback in fallback_chain:
 
-        # Don't retry the same model
+        # Only allow the designated OpenRouter fallback.
         if (
-            fallback.provider == config.provider
-            and fallback.model == config.model
+            fallback.provider != "openrouter"
+            or fallback.model != "nvidia/nemotron-3.5-super-vl:free"
         ):
             continue
 
-        print("\n==============================")
+        # Don't retry the same model.
+        if fallback.model == config.model:
+            continue
+
+        print("\n" + "=" * 50)
         print("USING FALLBACK MODEL")
-        print("==============================")
-        print("Provider :", fallback.provider)
-        print("Model    :", fallback.model)
+        print("PROVIDER : OpenRouter")
+        print(f"MODEL    : {fallback.model}")
+        print("=" * 50)
 
         try:
-
-            if fallback.provider == "gemini":
-                return _call_gemini(
-                    fallback.model,
-                    prompt,
-                    fallback.temperature
-                )
-
-            elif fallback.provider == "groq":
-                return _call_groq(
-                    fallback.model,
-                    prompt,
-                    fallback.temperature
-                )
-
-            elif fallback.provider == "ollama":
-                return _call_ollama(
-                    fallback.model,
-                    prompt,
-                    fallback.temperature
-                )
-
-            else:
-                return _call_openrouter(
-                    fallback.model,
-                    prompt,
-                    fallback.temperature
-                )
+            return _call_openrouter(
+                fallback.model,
+                prompt,
+                fallback.temperature,
+                task = task,
+                attempt = "fallback",
+            )
 
         except Exception as e:
-
             last_error = e
+            print(f"Fallback model failed: {e}")
 
-            print("Fallback failed:", e)
-
+    # ==========================================
+    # 3. Both Primary and Fallback Failed
+    # ==========================================
     raise RuntimeError(
-        f"LLM task '{task}' failed: {last_error}"
-    )
+        f"LLM task '{task}' failed. "
+        f"Last error: {last_error}"
+    ) from last_error
             
 def generate_answer(prompt):
     """
@@ -424,293 +800,1012 @@ def generate_answer(prompt):
     return response
 
 def answer_general_question(question):
+    """Answer a general question using recent conversation memory."""
+    global chat_history
+    global conversation_summary
 
-    prompt = f"""
-    Answer the following question.
+    # Get the six most recent completed conversation turns.
+    recent_turns = chat_history[-6:]
 
-    Question:
-    {question}
-    """
-
-    return generate_answer(
-        prompt
+    history_text = "\n\n".join(
+        f"User: {q}\nAssistant: {a}"
+        for q, a in recent_turns
     )
 
-def self_evaluate(question,context,answer):
-    
+    summary_text = (
+        conversation_summary.strip()
+        or "(No conversation summary yet.)"
+    )
+
+    history_text = (
+        history_text
+        or "(No recent conversation history.)"
+    )
+
+    # Debug logging
+    print(
+        "[MEMORY DEBUG] General answer context: "
+        f"summary_present={bool(conversation_summary.strip())}, "
+        f"history_turns={len(recent_turns)}, "
+        f"history_chars={len(history_text)}"
+    )
+
+    prompt = f"""You are a knowledgeable, precise, and helpful conversational AI assistant.
+
+    <task>
+    Answer the user's current question clearly, accurately, and directly.
+    </task>
+
+    <conversation_memory_rules>
+    1. Use the conversation summary and recent history as context for follow-up questions.
+
+    2. Treat explicit statements made by the user about themselves, including their name,
+       preferences, and background, as user-provided facts that can be recalled later.
+
+    3. If the user asks what they previously said or asks about a personal fact they shared,
+       check the summary and recent history before answering.
+
+    4. Do not claim the user never told you something when that information appears in the
+       supplied summary or history. Do not invent personal details that are not present.
+
+    5. Prior assistant acknowledgements can help interpret the conversation, but the user's
+       own statements are the primary evidence for facts about the user.
+    </conversation_memory_rules>
+
+    <guidelines>
+    1. Lead directly with the answer without introductory filler or meta-commentary.
+    2. Provide accurate, well-structured information proportional to the complexity of the question.
+    3. Preserve exact terminology, formulas, units, and standard conventions.
+    4. If a question is open-ended or has multiple valid interpretations, address the primary interpretation concisely.
+    </guidelines>
+
+    <conversation_context>
+      <conversation_summary>
+      {summary_text}
+      </conversation_summary>
+
+      <recent_history>
+      {history_text}
+      </recent_history>
+    </conversation_context>
+
+    <current_question>
+    {question}
+    </current_question>
+
+    Answer:"""
+
+    return generate_answer(prompt)
+
+def self_evaluate(question, context, answer):
     print("=" * 60)
     print("SELF EVAL CONTEXT LENGTH:", len(context))
     print("=" * 60)
 
-    prompt = f"""
-        Evaluate the RAG answer.
+    prompt = f"""You are an impartial Retrieval-Augmented Generation (RAG) Quality Evaluator.
 
-        Question:
-        {question}
+    <task>
+    Evaluate the candidate Answer against the provided Retrieved Context and User Question across two dimensions: Grounded Support and Completeness.
+    </task>
 
-        Context:
-        {context[:2000]}
+    <evaluation_rubric>
+    1. supported (boolean):
+    - true: Every factual claim, number, unit, date, and entity relationship in the Answer is directly supported by or logically entailed by the Retrieved Context (or the Answer appropriately states "Not found in document." when the context lacks the answer).
+    - false: The Answer introduces external facts, fabricates details, or contradicts the Retrieved Context.
+    2. complete (boolean):
+    - true: The Answer addresses all parts of the User Question that can be answered from the Retrieved Context.
+    - false: The Answer omits key relevant facts, numbers, or qualifiers present in the Retrieved Context.
+    3. confidence (integer 0-10):
+    - 9-10: Fully grounded, complete, exact figures/names preserved.
+    - 7-8: Grounded and accurate, with only minor stylistic or non-essential omissions.
+   - 4-6: Partially complete or contains ambiguous phrasing that needs refinement.
+   - 0-3: Unsupported claims, hallucinated figures, or fails to answer the question despite evidence in the context.
+   </evaluation_rubric>
 
-        Answer:
-        {answer}
+   <question>
+   {question}
+   </question>
 
-        Return ONLY valid JSON:
+    <retrieved_context>
+    {context[:4000]}
+    </retrieved_context>
 
-        {{
-          "supported": true,
-          "complete": true,
-          "confidence": 0-10,
-          "feedback": "short explanation"
-        }}
-    """
+    <candidate_answer>
+    {answer}
+    </candidate_answer>
+
+    <output_contract>
+    Return ONLY a single valid JSON object matching this exact schema (no markdown fences, no prose):
+    {{
+    "supported": true,
+    "complete": true,
+    "confidence": 10,
+    "feedback": "concise explanation of any missing facts or unsupported claims, or empty string if perfect"
+    }}
+    </output_contract>"""
 
     try:
-
         response = call_llm(
             task="self_evaluation",
             prompt=prompt
         )
-        
         print("\nRAW SELF EVAL")
         print(response)
 
-        return _extract_json_object(response)
+        result = _extract_json_object(response)
+        result.setdefault("evaluation_failed", False)
+        return result
 
     except Exception as e:
-
-        print(
-            "\nSELF EVAL ERROR:"
-        )
-
+        print("\nSELF EVAL ERROR:")
         print(str(e))
 
         return {
-            "supported": True,
-            "complete": True,
-            "confidence": 10,
-            "feedback": ""
+            "supported": False,
+            "complete": False,
+            "confidence": 0,
+            "feedback": "Self-evaluation failed; answer is unverified.",
+            "evaluation_failed": True,
         }
 
-@lru_cache(maxsize=512)
-def classify_question(question):
+def self_reflect(question, context, answer, evaluation_feedback=""):
+    prompt = f"""You are a Critical Self-Reflection Agent for a RAG system.
 
-    prompt = f"""
-    You are a RAG query classifier.
+    <task>
+    Critically inspect the Current Answer against the Question, Retrieved Context, and Initial Evaluation Feedback to detect subtle flaws before final delivery.
+    </task>
 
-    Analyze the user's question and return ONLY valid JSON.
+    <reflection_checklist>
+    1. Factual Precision: Are all names, technical terms, numbers, percentages, units, and dates copied with 100% fidelity from the context?
+    2. Multi-Chunk Synthesis: If the answer requires combining facts across multiple sections of the context, were all relevant pieces connected accurately?
+    3. Scope & Constraints: Did the answer respect qualifiers (e.g., time periods, conditions, specific entities) mentioned in the question?
+    4. Grounded Refusal: If the answer says "Not found in document.", verify whether the answer is actually hidden in the context under synonymous terminology.
+    </reflection_checklist>
 
-    Question:
+    <question>
     {question}
+    </question>
 
-    Classify the following:
+    <retrieved_context>
+    {context[:4000]}
+    </retrieved_context>
 
-    1. question_source
+    <current_answer>
+    {answer}
+    </current_answer>
 
-    Choose ONE:
+    <initial_evaluation_feedback>
+    {evaluation_feedback}
+    </initial_evaluation_feedback>
 
-    DOCUMENT
-    GENERAL
-
-    DOCUMENT:
-    Questions requiring uploaded documents.
-
-    GENERAL:
-    General knowledge.
-
-    ------------------------------------
-
-    2. query_type
-
-    Choose ONE:
-
-    factual
-    definition
-    concept
-    numerical
-    spanning
-    holistic
-    reasoning
-
-    Definitions:
-
-    factual
-    Questions asking for names, lists, titles, organizations,
-    projects, technologies, people, locations or other explicitly
-    stated facts.
-
-    Examples:
-    - What is the college name?
-    - Which programming languages are listed?
-    - Which backend framework is used?
-    - What LeetCode badge was achieved?
-
-    definition
-    Questions asking "What is ..."
-
-    concept
-    Questions asking why, purpose, role or explanation.
-
-    numerical
-    Questions asking for numbers, dates,
-    percentages, measurements or calculations.
-
-    spanning
-    Answer requires combining two or more sections.
-
-    holistic
-    Needs summarizing an entire document.
-
-    reasoning
-    Requires inference using multiple facts.
-
-    Return ONLY ONE valid JSON object.
-
-    You MUST include ALL THREE keys.
-
+    <output_contract>
+    Return ONLY a single valid JSON object (no markdown fences, no prose):
     {{
-        "question_source": "DOCUMENT or GENERAL",
-        "query_type": "factual | definition | concept | numerical | spanning | holistic | reasoning",
-        "intent": "fact_lookup | comparison | summarization | analysis | troubleshooting | howto | find_doc"
+    "needs_revision": false,
+    "critique": "specific, actionable revision instructions if needs_revision is true, otherwise empty string"
     }}
+    </output_contract>"""
 
-    Never omit any key.
-    Never add explanations.
-    Never add markdown.
-    Never return anything except the JSON object.
+    try:
+        response = call_llm(
+            task="self_reflection",
+            prompt=prompt
+        )
+        print("\nRAW SELF REFLECTION")
+        print(response)
+
+        result = _extract_json_object(response)
+        result.setdefault("reflection_failed", False)
+        return result
+
+    except Exception as e:
+        print("\nSELF REFLECTION ERROR:")
+        print(str(e))
+
+        return {
+            "needs_revision": False,
+            "critique": "",
+            "reflection_failed": True,
+        }
+
+def question_needs_rewrite_fallback(question, classification):
+    """
+    Conservative fallback used when the Decider is unavailable.
+    Does not make an additional LLM call.
     """
 
-    response = call_llm(
-        task="routing",
-        prompt=prompt
-    )
+    query_type = classification.get("query_type", "concept")
 
-    print("\nRAW CLASSIFICATION")
-    print(response)
+    # Short, direct questions usually do not need rewriting.
+    simple_query_types = {
+        "factual",
+        "definition",
+    }
 
-    classification = _extract_json_object(response)
+    if query_type in simple_query_types:
+        return False
 
-    question_lower = question.lower()
-
-    document_keywords = [
-        "niladri",
-        "resume",
-        "cgpa",
-        "leetcode",
-        "codechef",
-        "project",
-        "internship",
-        "college",
-        "skill",
-        "typing shooter",
-        "compressor",
-        "refrigeration",
-        "compressor efficiency",
-        "compression",
-        "air compressor"
+    # Conversational references may require history-aware rewriting.
+    reference_patterns = [
+        r"\bit\b",
+        r"\bthey\b",
+        r"\bthem\b",
+        r"\bthis\b",
+        r"\bthat\b",
+        r"\bthese\b",
+        r"\bthose\b",
+        r"\bthe same\b",
+        r"\bprevious\b",
+        r"\babove\b",
     ]
 
-    if any(keyword in question_lower for keyword in document_keywords):
-        classification["question_source"] = "DOCUMENT"
-
-    classification.setdefault(
-        "question_source",
-        "DOCUMENT"
-    )
-
-    classification.setdefault(
-        "query_type",
-        "concept"
-    )
-
-    classification.setdefault(
-        "intent",
-        "fact_lookup"
-    )
-
-    classification["question_source"] = (
-        classification["question_source"].upper()
-    )
-
-    classification["query_type"] = (
-        classification["query_type"].lower()
-    )
-
-    classification["intent"] = (
-        classification["intent"].lower()
-    )
-
-    return classification
-
-def self_correct_answer(
-    question,
-    context,
-    answer,
-    feedback 
+    if any(
+        re.search(pattern, question, re.IGNORECASE)
+        for pattern in reference_patterns
     ):
+        return True
 
-    prompt = f"""
-    You are improving an answer.
+    # Retain the existing conservative policy for other query types.
+    return True
 
-    Question:
-    {question}
+@lru_cache(maxsize=256)
+def classify_question(question, include_decomposition=True):
+    """
+    Classify a question using Perplexity Decider.
 
-    Context:
-    {context}
+    Returns:
+        question_source: GENERAL or DOCUMENT
+        query_type: factual, definition, concept, numerical,
+                    spanning, holistic, or reasoning
+        intent: fact_lookup, explanation, comparison, calculation,
+                summarization, procedure, recommendation, analysis,
+                or other
+        requires_decomposition: Boolean
+        decomposition_probability: Float between 0 and 1
 
-    Current Answer:
-    {answer}
-
-    Review Feedback:
-    {feedback}
-
-    Improve the answer using ONLY the context.
-
-    Rules:
-    - Keep correct information.
-    - Fix inaccuracies.
-    - Add missing information.
-    - Preserve exact numbers.
-    - Do not hallucinate.
-
-    Return only the improved answer.
+    Set include_decomposition=False for subquestions.
     """
 
-    response = call_llm(
+    # ---------------------------------------------------------
+    # FALLBACK IF DECIDER IS DISABLED
+    # ---------------------------------------------------------
+    if not DECIDER_ENABLED:
+        print("Decider is disabled. Using Qwen fallback.")
+
+        classification = classify_question_qwen_fallback(question)
+
+        classification.setdefault("question_source", "DOCUMENT")
+        classification.setdefault("query_type", "concept")
+        classification.setdefault("intent", "fact_lookup")
+        classification.setdefault("requires_decomposition", False)
+        classification.setdefault("decomposition_probability", 0.0)
+
+        return classification
+
+    try:
+        # -----------------------------------------------------
+        # DEFINE CLASSIFICATION DECISIONS
+        # -----------------------------------------------------
+        questions = {
+            "question_source": {
+                "type": "choice",
+                "instructions": (
+                    "Determine whether this question should be answered "
+                    "using uploaded documents or general knowledge. "
+                    "Choose DOCUMENT when the question explicitly refers "
+                    "to uploaded documents or asks about their contents. "
+                    "Choose GENERAL when the question asks for information "
+                    "independent of those documents. Do not choose DOCUMENT "
+                    "merely because a question shares a keyword with a file."
+                ),
+                "criteria": {
+                    "GENERAL": (
+                        "General knowledge, ordinary factual questions, "
+                        "or questions independent of uploaded document content."
+                    ),
+                    "DOCUMENT": (
+                        "Questions explicitly asking about uploaded files, "
+                        "their contents, or information that must be grounded "
+                        "in those files."
+                    ),
+                },
+            },
+
+            "query_type": {
+                "type": "choice",
+                "instructions": (
+                    "Classify the primary cognitive requirement of the "
+                    "question. Select exactly one category."
+                ),
+                "criteria": {
+                    "factual": (
+                        "A direct factual lookup or short question "
+                        "with a specific factual answer."
+                    ),
+                    "definition": (
+                        "A question asking for the meaning or definition "
+                        "of a term or concept."
+                    ),
+                    "concept": (
+                        "A question asking how something works or requesting "
+                        "a conceptual explanation."
+                    ),
+                    "numerical": (
+                        "A question requiring calculations or numerical solving."
+                    ),
+                    "spanning": (
+                        "A question spanning multiple topics, dimensions, "
+                        "entities, or related pieces of information."
+                    ),
+                    "holistic": (
+                        "A question requiring synthesis or an overall "
+                        "summary of a larger body of information."
+                    ),
+                    "reasoning": (
+                        "A question requiring multi-step inference, analysis, "
+                        "or a reasoned conclusion."
+                    ),
+                },
+            },
+
+            "intent": {
+                "type": "choice",
+                "instructions": (
+                    "Identify the user's primary intent. Select the single "
+                    "best category describing what the user wants."
+                ),
+                "criteria": {
+                    "fact_lookup": "Retrieve a specific fact or direct answer.",
+                    "explanation": "Explain a concept, mechanism, or reason.",
+                    "comparison": "Compare or contrast two or more entities.",
+                    "calculation": "Calculate a result or solve a numerical problem.",
+                    "summarization": "Summarize or synthesize information.",
+                    "procedure": "Provide steps, instructions, or a process.",
+                    "recommendation": "Recommend an option or action.",
+                    "analysis": "Analyze evidence, causes, relationships, or trade-offs.",
+                    "other": "Use when none of the other intent categories fits.",
+                },
+            },
+            "should_rewrite": {
+                "type": "choice",
+                "instructions": (
+                    "Decide whether rewriting the current question is likely "
+                    "to improve retrieval from the uploaded documents. "
+                    "Evaluate coreference, ambiguity, conversational references, "
+                    "query focus, and retrieval effectiveness. "
+                    "Choose YES if rewriting would resolve references, clarify "
+                    "the intended topic, remove irrelevant wording, or make a "
+                    "complex question easier to retrieve effectively. "
+                    "Choose NO if the original question is already clear, "
+                    "self-contained, and suitable for retrieval as written. "
+                    "Do not choose YES merely because a question is long or "
+                    "contains multiple concepts. Preserve all important "
+                    "technical concepts and the user's original intent."
+                ),
+                "criteria": {
+                    "YES": (
+                        "Rewriting is likely to improve retrieval by resolving "
+                        "references, clarifying ambiguity, or improving query focus."
+                    ),
+                    "NO": (
+                        "The question is already clear and self-contained, "
+                        "and rewriting is unlikely to improve retrieval."
+                    ),
+                },
+            },
+        }
+
+        # -----------------------------------------------------
+        # OPTIONAL DECOMPOSITION DECISION
+        # -----------------------------------------------------
+        if include_decomposition:
+            questions["requires_decomposition"] = {
+                "type": "noul",
+                "instructions": (
+                    "Estimate whether this question materially benefits "
+                    "from being divided into multiple independently "
+                    "answerable subquestions before retrieval and answer "
+                    "generation. Return a probability between 0 and 1 "
+                    "representing the likelihood that decomposition is needed."
+                ),
+            }
+
+        # -----------------------------------------------------
+        # CALL DECIDER
+        # -----------------------------------------------------
+        decision_result = call_decider(
+            state={"question": question},
+            questions=questions,
+            task_name="question_classification",
+        )
+
+        if not isinstance(decision_result, dict):
+            raise RuntimeError(
+                "Decider returned a response that is not a dictionary."
+            )
+
+        answers = decision_result.get("answers")
+
+        if not isinstance(answers, dict):
+            raise RuntimeError(
+                f"Decider response does not contain an answers dictionary: "
+                f"{decision_result}"
+            )
+
+        # -----------------------------------------------------
+        # EXTRACT CLASSIFICATION
+        # -----------------------------------------------------
+        try:
+            question_source = str(
+                answers["question_source"]["choice"]
+            ).strip().upper()
+
+            query_type = str(
+                answers["query_type"]["choice"]
+            ).strip().lower()
+
+            intent = str(
+                answers["intent"]["choice"]
+            ).strip().lower()
+
+            should_rewrite_choice = str(
+                answers["should_rewrite"]["choice"]
+            ).strip().upper()
+
+            if should_rewrite_choice not in {"YES", "NO"}:
+                raise RuntimeError(
+                    f"Unexpected should_rewrite decision: "
+                    f"{should_rewrite_choice!r}"
+                )
+        except (KeyError, TypeError) as exc:
+            raise RuntimeError(
+                "Decider returned incomplete classification answers. "
+                f"Received: {answers}"
+            ) from exc
+
+        # -----------------------------------------------------
+        # VALIDATE CLASSIFICATION VALUES
+        # -----------------------------------------------------
+        if question_source not in VALID_QUESTION_SOURCES:
+            raise RuntimeError(
+                f"Unexpected question_source: {question_source!r}"
+            )
+
+        if query_type not in VALID_QUERY_TYPES:
+            raise RuntimeError(
+                f"Unexpected query_type: {query_type!r}"
+            )
+
+        if intent not in VALID_INTENTS:
+            raise RuntimeError(
+                f"Unexpected intent: {intent!r}"
+            )
+
+        classification = {
+            "question_source": question_source,
+            "query_type": query_type,
+            "intent": intent,
+            "should_rewrite": should_rewrite_choice == "YES",
+        }
+
+        # -----------------------------------------------------
+        # EXTRACT DECOMPOSITION PROBABILITY
+        # -----------------------------------------------------
+        if include_decomposition:
+            decomposition_answer = answers.get(
+                "requires_decomposition", {}
+            )
+
+            if (
+                not isinstance(decomposition_answer, dict)
+                or "noul" not in decomposition_answer
+            ):
+                raise RuntimeError(
+                    "Decider did not return the expected "
+                    "'requires_decomposition.noul' probability. "
+                    f"Received: {decomposition_answer}"
+                )
+
+            try:
+                decomposition_probability = float(
+                    decomposition_answer["noul"]
+                )
+            except (TypeError, ValueError) as exc:
+                raise RuntimeError(
+                    "Invalid decomposition probability from Decider."
+                ) from exc
+
+            if not 0.0 <= decomposition_probability <= 1.0:
+                raise RuntimeError(
+                    "Decomposition probability must be between 0 and 1."
+                )
+
+            classification["decomposition_probability"] = (
+                decomposition_probability
+            )
+
+            classification["requires_decomposition"] = (
+                decomposition_probability
+                >= DECIDER_DECOMPOSITION_THRESHOLD
+            )
+
+        else:
+            classification["decomposition_probability"] = 0.0
+            classification["requires_decomposition"] = False
+
+        # -----------------------------------------------------
+        # LOG RESULTS
+        # -----------------------------------------------------
+        print("\nDECIDER CLASSIFICATION")
+        print(classification)
+
+        if include_decomposition:
+            print(
+                "DECOMPOSITION PROBABILITY:",
+                f"{classification['decomposition_probability']:.3f}",
+            )
+
+            print(
+                "DECOMPOSITION REQUIRED:",
+                classification["requires_decomposition"],
+            )
+
+        return classification
+
+    except Exception as e:
+        # -----------------------------------------------------
+        # QWEN FALLBACK
+        # -----------------------------------------------------
+        print(f"\nDECIDER CLASSIFICATION ERROR: {e}")
+        print("Falling back to the Qwen-based classifier.")
+
+        try:
+            classification = classify_question_qwen_fallback(question)
+
+            if not isinstance(classification, dict):
+                raise TypeError(
+                    "Qwen fallback did not return a dictionary."
+                )
+
+            classification.setdefault("question_source", "DOCUMENT")
+            classification.setdefault("query_type", "concept")
+            classification.setdefault("intent", "fact_lookup")
+
+            # Do not decompose automatically when Decider fails.
+            classification["requires_decomposition"] = False
+            classification["decomposition_probability"] = 0.0
+
+            return classification
+
+        except Exception as fallback_error:
+            print(f"QWEN CLASSIFICATION ERROR: {fallback_error}")
+
+            # Conservative defaults prevent a failed classifier
+            # from accidentally triggering decomposition.
+            return {
+                "question_source": "DOCUMENT",
+                "query_type": "concept",
+                "intent": "fact_lookup",
+                "requires_decomposition": False,
+                "decomposition_probability": 0.0,
+            }
+
+def _extract_json_object(value):
+    """Extract and parse a JSON object from an LLM response."""
+
+    if isinstance(value, dict):
+        return value
+
+    if not isinstance(value, str):
+        raise TypeError(
+            f"Expected a string or dictionary, got {type(value).__name__}"
+        )
+
+    text = value.strip()
+
+    # Remove Markdown JSON fences, if present.
+    text = re.sub(
+        r"^\s*```(?:json)?\s*|\s*```\s*$",
+        "",
+        text,
+        flags=re.IGNORECASE,
+    ).strip()
+
+    # Locate the beginning of a JSON object.
+    start = text.find("{")
+
+    if start == -1:
+        raise ValueError("No JSON object found in the response.")
+
+    # Parse the first complete JSON object.
+    decoder = json.JSONDecoder()
+    result, _ = decoder.raw_decode(text[start:])
+
+    if not isinstance(result, dict):
+        raise ValueError("The parsed JSON value is not an object.")
+
+    return result
+
+def should_decompose_question_jev(question):
+    """
+    Use Jev to decide whether a question warrants decomposition.
+
+    Returns:
+        True  -> attempt decomposition with the existing generator.
+        False -> answer the question directly.
+    """
+
+    questions = {
+        "requires_decomposition": {
+            "type": "noul",
+            "instructions": (
+                "Determine whether answering the question accurately "
+                "requires dividing it into multiple independently "
+                "answerable subquestions. Answer yes only when "
+                "multiple distinct information requirements or "
+                "reasoning steps make decomposition materially useful. "
+                "A simple factual lookup, definition, or single-concept "
+                "explanation should not be decomposed."
+            ),
+            "criteria": {
+                "true": (
+                    "The question requires multiple distinct facts, "
+                    "entities, comparisons, document sections, or "
+                    "intermediate answers that should be investigated "
+                    "separately before synthesis."
+                ),
+                "false": (
+                    "The question can be answered directly through "
+                    "one coherent retrieval and answer-generation path."
+                ),
+            },
+        }
+    }
+
+    try:
+        result = call_decider(
+            state={
+                "question": question,
+            },
+            questions=questions,
+        )
+
+        decision = result["answers"]["requires_decomposition"]
+
+        probability = float(decision.get("noul", 0.5))
+
+        print("\nJEV DECOMPOSITION DECISION")
+        print(f"Probability of requiring decomposition: {probability:.3f}")
+
+        # Conservative initial policy: decompose only when Jev's
+        # estimated probability exceeds the configured threshold.
+        return probability >= DECIDER_DECOMPOSITION_THRESHOLD
+
+    except Exception as e:
+        print(f"\nJEV DECOMPOSITION ERROR: {e}")
+
+        # Fail safely: answer directly rather than triggering
+        # potentially unnecessary decomposition.
+        return False
+
+@lru_cache(maxsize=512)
+def classify_question_qwen_fallback(question):
+    """
+    Universally classify a query for a RAG application.
+
+    Returns:
+        {
+            "question_source": "DOCUMENT" | "GENERAL",
+            "query_type": str,
+            "intent": str
+        }
+
+    Classification is based on the user's information needs and intent,
+    not on hardcoded topics or incidental vocabulary matches.
+    """
+
+    prompt = f"""You are a Universal Query Router and Taxonomy Classifier
+    for a Retrieval-Augmented Generation (RAG) system.
+
+    Your job is to classify the user's question along three dimensions:
+    1. Intended information source.
+    2. Structural query type.
+    3. User intent.
+
+    Do not answer the question. Return only the classification.
+
+    <classification_principles>
+
+    A. INFORMATION SOURCE
+
+    Choose DOCUMENT when answering correctly requires consulting the
+    uploaded knowledge base, including when the user asks to:
+
+    - Retrieve facts or details from uploaded material.
+    - Explain or define something in the context of uploaded material.
+    - Summarize, compare, analyze, or synthesize document contents.
+    - Locate information in a file, section, page, table, or passage.
+    - Answer a follow-up that depends on previously retrieved document content.
+    - Draw conclusions from evidence that must be grounded in the documents.
+
+    Choose GENERAL when the user requests information that can be answered
+    independently of the uploaded knowledge base, including:
+
+    - General knowledge or explanations.
+    - Public facts or information about the world.
+    - General advice, recommendations, or instructions.
+    - Programming, mathematics, science, or other domain questions that
+    do not require consulting the uploaded material.
+    - Greetings, conversation, or other non-document interactions.
+
+    IMPORTANT DISTINCTIONS:
+
+    1. Classify according to the user's intended information source,
+    not merely the subject or wording of the question.
+
+    2. The presence of uploaded documents does not automatically make a
+    question document-based.
+
+    3. A topic appearing in the documents does not automatically make a
+    question document-based.
+
+    4. A question about a technical topic, person, organization, definition,
+    or factual detail may be either DOCUMENT or GENERAL.
+
+    5. Explicit references to uploaded material, such as "according to
+    the document", "in my notes", or "from the uploaded report", strongly
+    indicate DOCUMENT.
+
+    6. If the question depends on prior conversation that contains
+    document-derived information, classify it as DOCUMENT when that
+    information is necessary to answer.
+
+    7. For ambiguous questions, infer the intended source from the wording
+    and available conversation context. Do not classify every ambiguous
+    question as DOCUMENT merely because documents exist.
+
+    8. Do not use lexical overlap with document contents as a substitute
+    for understanding the user's intent.
+
+    B. QUERY TYPE
+
+    Choose exactly one:
+
+    - factual:
+    Direct retrieval of a fact, name, property, attribute, list, or value.
+
+    - definition:
+    A request for the meaning or definition of a term, concept, or component.
+
+    - concept:
+    An explanation of how something works, why it works, or its purpose.
+
+    - numerical:
+    A calculation or request involving quantities, measurements, formulas,
+    numerical values, or mathematical relationships.
+
+    - spanning:
+    A question requiring synthesis across multiple sections, entities,
+    topics, or pieces of information.
+
+    - holistic:
+    A broad overview, comprehensive summary, or synthesis of an entire
+    document, collection, system, or major topic.
+
+    - reasoning:
+    A question requiring inference, multi-step reasoning, causal analysis,
+    application of rules, or drawing conclusions from evidence.
+
+    Choose the type that best represents the main cognitive operation
+    required to answer the question.
+
+    C. USER INTENT
+
+    Choose exactly one:
+
+    - fact_lookup:
+    Retrieve a specific fact, value, entity, or detail.
+
+    - comparison:
+    Compare or contrast multiple items, methods, entities, or alternatives.
+
+    - summarization:
+    Condense a document, topic, section, or collection of information.
+
+    - analysis:
+    Examine relationships, causes, trade-offs, performance, or implications.
+
+    - troubleshooting:
+    Diagnose a problem, error, unexpected behavior, or failure.
+
+    - howto:
+    Explain how to perform a task or follow a procedure.
+
+    - find_doc:
+    Locate information within a document, file, page, section, or collection.
+
+    Select the intent that best represents the user's primary objective.
+
+    </classification_principles>
+
+    <question>
+    {question}
+    </question>
+
+    <output_contract>
+    Return ONLY one valid JSON object containing exactly these three keys:
+
+    {{
+        "question_source": "DOCUMENT",
+        "query_type": "concept",
+        "intent": "fact_lookup"
+    }}
+
+    Requirements:
+    - question_source must be DOCUMENT or GENERAL.
+    - query_type must be one of the seven defined query types.
+    - intent must be one of the seven defined intents.
+    - Do not include explanations, comments, Markdown, or additional keys.
+    </output_contract>
+    """
+
+    valid_sources = {"DOCUMENT", "GENERAL"}
+
+    valid_query_types = {
+        "factual",
+        "definition",
+        "concept",
+        "numerical",
+        "spanning",
+        "holistic",
+        "reasoning",
+    }
+
+    valid_intents = {
+        "fact_lookup",
+        "comparison",
+        "summarization",
+        "analysis",
+        "troubleshooting",
+        "howto",
+        "find_doc",
+    }
+
+    try:
+        response = call_llm(
+            task="routing",
+            prompt=prompt,
+        )
+
+        print("\nRAW CLASSIFICATION")
+        print(response)
+
+        classification = _extract_json_object(response)
+
+        if not isinstance(classification, dict):
+            raise ValueError(
+                "Classifier did not return a valid JSON object."
+            )
+
+        question_source = str(
+            classification.get("question_source", "")
+        ).strip().upper()
+
+        query_type = str(
+            classification.get("query_type", "")
+        ).strip().lower()
+
+        intent = str(
+            classification.get("intent", "")
+        ).strip().lower()
+
+        if question_source not in valid_sources:
+            raise ValueError(
+                f"Invalid question_source: {question_source}"
+            )
+
+        if query_type not in valid_query_types:
+            raise ValueError(
+                f"Invalid query_type: {query_type}"
+            )
+
+        if intent not in valid_intents:
+            raise ValueError(
+                f"Invalid intent: {intent}"
+            )
+
+    except Exception as e:
+        print(f"\nCLASSIFICATION ERROR: {e}")
+
+        # Preserve the existing conservative fallback behavior.
+        question_source = "DOCUMENT"
+        query_type = "concept"
+        intent = "fact_lookup"
+
+    result = {
+        "question_source": question_source,
+        "query_type": query_type,
+        "intent": intent,
+    }
+
+    print("FINAL CLASSIFICATION")
+    print(result)
+
+    return result
+
+def self_correct_answer(question, context, answer, feedback):
+    prompt = f"""You are a Precision Answer Revision Specialist for a RAG system.
+
+    <task>
+    Revise and improve the Current Answer using ONLY the provided Retrieved Context to resolve all issues noted in the Review Feedback.
+    </task>
+
+    <strict_rules>
+    1. Grounding: Use ONLY facts explicitly stated in or directly entailed by the Retrieved Context. Never introduce outside knowledge or assumptions.
+    2. Surgical Repair: Remove any unsupported claims identified in the feedback, and add any missing facts, numbers, or qualifiers from the context.
+    3. Exact Fidelity: Preserve all proper nouns, technical terms, numbers, units, equations, and dates exactly as written in the context.
+    4. Direct Output: Return ONLY the final revised answer text. Do not include preambles, apologies, or explanations of what you changed.
+    5. Fallback: If the Retrieved Context genuinely contains no information to answer the question, output exactly: "Not found in document."
+    </strict_rules>
+
+    <question>
+    {question}
+    </question>
+
+    <retrieved_context>
+    {context}
+    </retrieved_context>
+
+    <current_answer>
+    {answer}
+    </current_answer>
+
+    <review_feedback>
+    {feedback}
+    </review_feedback>
+
+    Revised Answer:"""
+
+    return call_llm(
         task="self_correction",
         prompt=prompt
     )
 
-    return response
+def verify_answer(question, context, answer):
+    prompt = f"""You are a Strict Factual Verification & Entailment Auditor.
 
-def verify_answer(
-    question,
-    context,
-    answer
-    ):
+    <task>
+    Verify whether every factual claim, number, unit, date, and attribution in the Candidate Answer is entailed by the Retrieved Context.
+    </task>
 
-    prompt = f"""
-You are a fact checking system.
+    <verification_rules>
+    1. If the Candidate Answer is "Not found in document.", mark "supported": true ONLY if the Retrieved Context genuinely lacks the information needed to answer the Question.
+    2. Mark "supported": true if every statement and figure in the Candidate Answer is substantiated by the Retrieved Context.
+    3. Mark "supported": false if any claim, number, unit, or relationship in the Candidate Answer contradicts or is absent from the Retrieved Context.
+    </verification_rules>
 
-Question:
-{question}
+    <question>
+    {question}
+    </question>
 
-Context:
-{context}
+    <retrieved_context>
+    {context[:4000]}
+    </retrieved_context>
 
-Answer:
-{answer}
+    <candidate_answer>
+    {answer}
+    </candidate_answer>
 
-Return ONLY valid JSON.
-
-{{
-    "supported": true,
-    "confidence": 10,
-    "feedback": "short explanation"
-}}
-"""
+    <output_contract>
+    Return ONLY a single valid JSON object (no markdown fences, no extra text):
+    {{
+        "supported": true,
+        "confidence": 10,
+        "feedback": "pinpoint any unsupported claim or missing fact, or state 'All claims verified'"
+    }}
+    </output_contract>"""
 
     try:
-
         response = call_llm(
             task="verification",
             prompt=prompt
@@ -719,55 +1814,127 @@ Return ONLY valid JSON.
         print("\nRAW VERIFY")
         print(response)
 
-        return _extract_json_object(response)
+        result = _extract_json_object(response)
+        result.setdefault("verification_failed", False)
+        return result
 
     except Exception as e:
-
         print("\nVERIFY ERROR:")
         print(str(e))
 
         return {
-            "supported": True,
-            "confidence": 10,
-            "feedback": "Verification failed"
+            "supported": False,
+            "confidence": 0,
+            "feedback": "Verification failed; answer remains unverified.",
+            "verification_failed": True,
         }
 
-def improve_answer(
-    question,
-    context,
-    answer,
-    feedback
-    ):
+def merge_subquestion_rankings(ranked_lists, rrf_k=60):
+    """
+    Merge ranked document lists from multiple subquestions using RRF.
 
-    prompt = f"""
-    Question:
-    {question}
+    Each subquestion contributes its own ranking.
+    Documents appearing in multiple lists receive a higher score.
 
-    Context:
-    {context}
-
-    Previous Answer:
-    {answer}
-
-    Feedback:
-    {feedback}
-
-    Generate a better answer.
-
-    Use only the context.
+    Returns a single ranking suitable for evaluating the combined
+    evidence retrieved for the original multi-part question.
     """
 
-    return generate_answer(
-        prompt
+    scores = {}
+    documents = {}
+
+    for ranked_docs in ranked_lists:
+        seen_in_list = set()
+
+        for rank, doc in enumerate(ranked_docs, start=1):
+            metadata = getattr(doc, "metadata", {}) or {}
+
+            filename = (
+                metadata.get("filename")
+                or metadata.get("document_name")
+                or metadata.get("source")
+                or ""
+            )
+
+            page = metadata.get("page", "")
+
+            chunk = (
+                metadata.get("chunk_id")
+                or metadata.get("chunk_index")
+                or metadata.get("chunk")
+                or ""
+            )
+
+            # Identify the chunk consistently across subquestion rankings.
+            key = (
+                os.path.basename(str(filename)).casefold(),
+                str(page),
+                str(chunk),
+                str(getattr(doc, "page_content", "")),
+            )
+
+            # A document must contribute only once per ranked list.
+            if key in seen_in_list:
+                continue
+
+            seen_in_list.add(key)
+
+            scores[key] = scores.get(key, 0.0) + (
+                1.0 / (rrf_k + rank)
+            )
+
+            documents[key] = doc
+
+    ordered_keys = sorted(
+        scores,
+        key=lambda key: scores[key],
+        reverse=True,
     )
+
+    return [documents[key] for key in ordered_keys]
+
+def improve_answer(question, context, answer, feedback):
+    prompt = f"""You are a Grounded Answer Refinement Assistant.
+
+    <task>
+    Refine the Previous Answer to fully address the Question and incorporate the Feedback using ONLY the provided Context.
+    </task>
+
+    <rules>
+    - Preserve all verified facts, numbers, units, and names from the Context.
+    - Correct any omissions or inaccuracies highlighted in the Feedback.
+    - Output ONLY the improved answer with no meta-commentary.
+    </rules>
+
+    <question>
+    {question}
+    </question>
+
+    <context>
+    {context}
+    </context>
+
+    <previous_answer>
+    {answer}
+    </previous_answer>
+
+    <feedback>
+    {feedback}
+    </feedback>
+
+    Improved Answer:"""
+
+    return generate_answer(prompt)
 
 CHUNK_SIZE = 1000
 CHUNK_OVERLAP = 200
+
 splitter = MarkdownTextSplitter(
     chunk_size=CHUNK_SIZE,
     chunk_overlap=CHUNK_OVERLAP
 )
 
+<<<<<<< HEAD
 embedding = None
 
 def get_embedding():
@@ -777,28 +1944,35 @@ def get_embedding():
             model_name="BAAI/bge-small-en-v1.5"
         )
     return embedding
+=======
+embedding = GoogleGenerativeAIEmbeddings(
+    model="gemini-embedding-2",
+    google_api_key=GEMINI_API_KEY or os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY"),
+    output_dimensionality=768,
+)
+>>>>>>> 89fc3a2 (Improve RAG pipeline)
 
 def rewrite_chunk(text):
+    prompt = f"""You are a Document Indexing & Retrieval Optimization Specialist.
 
-        prompt = f"""
-    Rewrite the following text for retrieval.
+    <task>
+    Rewrite the following document chunk to maximize both semantic vector similarity and lexical keyword matching while preserving 100% factual fidelity.
+    </task>
 
-    Rules:
-    1. Preserve all facts.
-    2. Add clarifying context.
-    3. Expand abbreviations.
-    4. Add searchable keywords.
-    5. Do NOT invent information.
+    <rules>
+    1. Preserve every fact, number, unit, formula, date, proper noun, and technical identifier verbatim.
+    2. Resolve local pronouns or implicit references within the chunk where the subject is clear.
+    3. Expand domain abbreviations alongside their acronym (e.g., "Term (ACRONYM)") only when unambiguous.
+    4. Do NOT invent, extrapolate, or remove any factual information.
+    5. Output ONLY the rewritten text without introductory or closing remarks.
+    </rules>
 
-    Text:
+    <chunk_text>
     {text}
-    """
+    </chunk_text>
 
-knowledge_bases = {}
-vectordb = None
-retriever = None
-bm25 = None
-all_chunks = None
+    Rewritten Chunk:"""
+    return call_llm(task="query_rewrite", prompt=prompt)
 
 def process_document(files):
     global vectordb
@@ -806,6 +1980,7 @@ def process_document(files):
     global bm25
     global all_chunks
     global parent_docs
+    global pending_clarification
     global conversation_summary
 
     print("process_document called")
@@ -820,6 +1995,8 @@ def process_document(files):
         chat_history.clear()
         pending_clarification = None
         conversation_summary = ""
+        classify_question.cache_clear() 
+        generate_search_queries.cache_clear()
 
         if not files:
             return "No files uploaded."
@@ -842,20 +2019,10 @@ def process_document(files):
             for doc in docs:
                 doc.metadata["filename"] = os.path.basename(file.name)
                 doc.metadata["parent_id"] = parent_id
-                parent_docs[
-                    doc.metadata["parent_id"]
-                ] = {
-
+                parent_docs[doc.metadata["parent_id"]] = {
                     "content": doc.page_content,
-
-                    "page": doc.metadata.get(
-                        "page",
-                        None
-                    ),
-
-                    "filename": os.path.basename(
-                        file.name
-                    )
+                    "page": doc.metadata.get("page", None),
+                    "filename": os.path.basename(file.name),
                 }
                 parent_id += 1
 
@@ -868,48 +2035,31 @@ def process_document(files):
 
         for idx, chunk in enumerate(chunks):
             chunk.metadata["chunk_index"] = idx
-
             chunk.metadata.setdefault(
                 "filename",
-                chunk.metadata.get(
-                    "source",
-                    "unknown"
-                )
+                chunk.metadata.get("source", "unknown")
             )
-
             chunk.metadata.setdefault(
                 "document_name",
                 chunk.metadata["filename"]
             )
-
-            chunk.metadata.setdefault(
-                "parent_id",
-                idx
-            )
-            chunk.metadata["section"] = detect_section(
-                chunk.page_content
-            )
+            chunk.metadata.setdefault("parent_id", idx)
+            chunk.metadata["section"] = detect_section(chunk.page_content)
             chunk.metadata["chunk_id"] = f"chunk_{idx}"
+            chunk.metadata["token_count"] = len(chunk.page_content.split())
+            chunk.metadata["char_count"] = len(chunk.page_content)
 
-            chunk.metadata["token_count"] = len(
-                chunk.page_content.split()
-            )
-
-            chunk.metadata["char_count"] = len(
-                chunk.page_content
-            )
-        
         if ENABLE_REWRITING:
             print("Rewriting Chunks...")
             for chunk in chunks:
                 try:
-                    # rewritten = rewrite_chunk(chunk.page_content)
-                    # if not rewritten:
-                    #     continue
-
                     chunk.metadata["original_text"] = chunk.page_content
-                    # chunk.metadata["retrieval_text"] = rewritten
-                    # chunk.page_content = rewritten
+                    rewritten = rewrite_chunk(chunk.page_content)
+                    if not rewritten:
+                        continue
+
+                    chunk.metadata["retrieval_text"] = rewritten
+                    chunk.page_content = rewritten
 
                 except Exception:
                     print("\nREWRITE ERROR")
@@ -933,7 +2083,12 @@ def process_document(files):
 
         vectordb = Chroma.from_documents(
             documents=chunks,
+<<<<<<< HEAD
             embedding=get_embedding(),
+=======
+            embedding=embedding,
+            persist_directory="chroma_db",
+>>>>>>> 89fc3a2 (Improve RAG pipeline)
         )
 
         knowledge_bases["default"] = vectordb
@@ -957,188 +2112,101 @@ def process_document(files):
         return error
 
 def chat(message, history):
-    global retriever
-
     if history is None:
         history = []
-
-    if retriever is None:
-        history.append(
-            (
-                message,
-                "Please upload documents first."
-            )
-        )
+    if not message or not message.strip():
         return history, history, ""
 
     try:
-
         start = time.time()
-
         print("CALLING answer_question")
 
         result = answer_question(message)
-
         print("ANSWER RECEIVED")
 
         answer = result["answer"]
         combined_docs = result["sources"]
 
         sources = []
-
         for doc in combined_docs:
-
-            filename = doc.metadata.get(
-                "filename",
-                "Unknown File"
-            )
-
+            filename = doc.metadata.get("filename", "Unknown File")
             page = doc.metadata.get("page")
-
             if page is not None:
-                sources.append(
-                    f"{filename} - Page {page + 1}"
-                )
+                sources.append(f"{filename} - Page {page + 1}")
 
-        source_text = "\n".join(
-            sorted(set(sources))
-        )
-
+        source_text = "\n".join(sorted(set(sources)))
         final_answer = answer
 
         if source_text:
+            final_answer += "\n\nSources:\n" + source_text
 
-            final_answer += (
-                "\n\nSources:\n"
-                + source_text
-            )
+        print(f"LLM Time: {time.time() - start:.2f} sec")
 
-        print(
-            f"LLM Time: {time.time()-start:.2f} sec"
-        )
-
-        history.append({
-            "role": "user",
-            "content": message
-        })
-
-        history.append({
-            "role": "assistant",
-            "content": final_answer
-        })
+        history.append({"role": "user", "content": message})
+        history.append({"role": "assistant", "content": final_answer})
 
         return history, history, ""
 
     except Exception as e:
-
         print(e)
-
-        history.append(
-            (
-                message,
-                f"Error: {str(e)}"
-            )
-        )
-
+        history.append({"role": "user", "content": message})
+        history.append({"role": "assistant", "content": f"Error: {str(e)}"})
         return history, history, ""
 
 def detect_ambiguity(question):
+    history_text = "\n".join(
+        f"User: {q}\nAssistant: {a}" for q, a in chat_history[-3:]
+    )
 
-    prompt = f"""
-    Determine whether the question truly requires clarification.
+    prompt = f"""You are a Pragmatic Query Ambiguity Detector for a conversational RAG assistant.
 
-    Only mark ambiguous if it CANNOT be answered.
+    <task>
+    Determine whether the User Question is critically underspecified and impossible to search or answer, even when considering the Conversation Summary and Recent History.
+    </task>
 
-    Examples:
+    <decision_rules>
+    1. Mark "ambiguous": false for 95%+ of questions, including broad questions (e.g., "Summarize the document", "What projects or methods are discussed?") or follow-up questions whose pronouns ("it", "they", "that") can be resolved from Recent History.
+    2. Mark "ambiguous": true ONLY when the question contains an unresolvable reference (e.g., "Compare them" or "How do I update it?" with zero prior conversation context) or is a fragment lacking a clear subject.
+    </decision_rules>
 
-    Question:
-    Can you provide a summary of Niladri's technical projects?
+    <conversation_summary>
+    {conversation_summary}
+    </conversation_summary>
 
-    Answer:
-    {{
-        "ambiguous": false,
-        "clarification": ""
-    }}
+    <recent_history>
+    {history_text}
+    </recent_history>
 
-    Question:
-    What percentage did Niladri score in Higher Secondary?
+    <question>
+    {question}
+    </question>
 
-    Answer:
-    {{
-        "ambiguous": false,
-        "clarification": ""
-    }}
-
-    Question:
-    How do I update it?
-
-    Answer:
-    {{
-      "ambiguous": true,
-      "clarification": "What does 'it' refer to?"
-    }}
-
-    Question:
-    Compare them.
-
-    Answer:
-    {{
-        "ambiguous": true,
-        "clarification": "Which items would you like compared?"
-    }}
-
-    Question:
-    Which skills listed in the resume were applied in the Conversational RAG Knowledge Assistant project?
-
-    Answer:
-    {{
-        "ambiguous": false,
-        "clarification": ""
-    }}
-
-    Question:
-    Can you provide a summary of Niladri's technical projects?
-
-    Answer:
+    <output_contract>
+    Return ONLY a single valid JSON object:
     {{
     "ambiguous": false,
-    "clarification": ""
+    "clarification": "brief, polite clarifying question if ambiguous is true, else empty string"
     }}
-
-    Question:
-    {question}
-    """
-
+    </output_contract>"""
     try:
-
-        response = local_llm.invoke(
-            prompt
-        )
-
-        return _extract_json_object(
-            response.content
-        )
-
+        response = call_llm(task="routing", prompt=prompt)
+        return _extract_json_object(response)
     except Exception:
-
         return {
             "ambiguous": False,
             "clarification": ""
         }
-        
-def bm25_search(query, top_k=3):
 
+def bm25_search(query, top_k=3):
     global bm25
     global all_chunks
 
-    if bm25 is None:
+    if bm25 is None or not all_chunks:
         return []
 
-    tokenized_query = query.split()
+    tokenized_query = query.lower().split()
 
-    scores = bm25.get_scores(
-        tokenized_query
-    )
+    scores = bm25.get_scores(tokenized_query)
 
     ranked = sorted(
         zip(all_chunks, scores),
@@ -1148,8 +2216,7 @@ def bm25_search(query, top_k=3):
 
     return [
         chunk
-        for chunk, score
-        in ranked[:top_k]
+        for chunk, score in ranked[:top_k]
     ]
 
 def reciprocal_rank_fusion(vector_docs,bm25_docs,k=60):
@@ -1227,11 +2294,262 @@ def rerank_documents(query, docs, top_k=3):
         for doc, score in ranked[:top_k]
     ]
 
+def run_answer_quality_pipeline(question, context, answer, *, evidence=None, is_subquestion=False):
+    """Run the configured quality checks for a top-level answer.
+
+    Subquestion calls intentionally skip these checks. The final synthesized
+    answer from a decomposed question is checked once by the parent call.
+    """
+    review = {
+        "supported": True,
+        "complete": True,
+        "confidence": 10,
+        "feedback": "",
+        "evaluation_failed": False,
+    }
+    reflection = {
+        "needs_revision": False,
+        "critique": "",
+        "reflection_failed": False,
+    }
+    verification = {
+        "supported": True,
+        "feedback": "",
+        "verification_failed": False,
+    }
+
+    # STEP 8: SELF-EVALUATION
+    if ENABLE_SELF_EVALUATION and not is_subquestion:
+        stage = time.time()
+        evaluation_evidence = evidence if evidence is not None else context
+        review = self_evaluate(question, evaluation_evidence, answer)
+        print(f"Self Evaluation Time: {time.time() - stage:.2f} sec")
+    else:
+        print("Self-evaluation skipped:", "subquestion" if is_subquestion else "feature disabled")
+
+    # ============================================================
+    # STEP 9: CONDITIONAL SELF-REFLECTION
+    # ============================================================
+
+    review_confidence = float(review.get("confidence", 0))
+    review_supported = review.get("supported", False)
+    review_complete = review.get("complete", False)
+
+    # Reflect only when the first evaluation identifies uncertainty
+    # or a potential answer-quality problem.
+    needs_reflection = (
+        review.get("evaluation_failed", False)
+        or not review_supported
+        or not review_complete
+        or review_confidence < 8
+    )
+
+    if (
+        ENABLE_SELF_REFLECTION
+        and not is_subquestion
+        and needs_reflection
+    ):
+        stage = time.time()
+
+        reflection = self_reflect(
+            question,
+            context,
+            answer,
+            review.get("feedback", ""),
+        )
+
+        print(
+            f"Self Reflection Time: "
+            f"{time.time() - stage:.2f} sec"
+        )
+
+    elif ENABLE_SELF_REFLECTION and not is_subquestion:
+        print(
+            "Self-reflection skipped: "
+            "initial evaluation indicates a sufficiently strong answer."
+        )
+
+    else:
+        print(
+            "Self-reflection skipped:",
+            "subquestion" if is_subquestion
+            else "feature disabled"
+        )
+
+    # ============================================================
+    # STEP 11: BOUNDED SELF-CORRECTION
+    # ============================================================
+
+    needs_correction = (
+        not review.get("evaluation_failed", False)
+        and (
+            not review.get("supported", False)
+            or not review.get("complete", False)
+            or float(review.get("confidence", 0)) < 7
+        )
+    ) or (
+        reflection.get("needs_revision", False)
+        and not reflection.get("reflection_failed", False)
+    )
+
+    if (
+        ENABLE_SELF_CORRECTION
+        and not is_subquestion
+        and needs_correction
+    ):
+        combined_feedback = " | ".join(
+            filter(
+                None,
+                [
+                    review.get("feedback", ""),
+                    reflection.get("critique", ""),
+                ],
+            )
+        )
+
+        stage = time.time()
+
+        answer = normalize_answer(
+            self_correct_answer(
+                question,
+                context,
+                answer,
+                combined_feedback
+                or "Improve grounding and completeness using the provided context.",
+            )
+        )
+
+        print(
+            f"Self Correction Time: "
+            f"{time.time() - stage:.2f} sec"
+        )
+
+        # One re-evaluation after correction.
+        stage = time.time()
+
+        review = self_evaluate(
+            question,
+            context,
+            answer,
+        )
+
+        print(
+            f"Post-Correction Evaluation Time: "
+            f"{time.time() - stage:.2f} sec"
+        )
+
+    elif ENABLE_SELF_CORRECTION and not is_subquestion:
+        print(
+            "Self-correction skipped: "
+            "answer passed the correction trigger."
+        )
+
+    else:
+        print(
+            "Self-correction skipped:",
+            "subquestion" if is_subquestion
+            else "feature disabled"
+        )
+
+    # STEP 11: ANSWER VERIFICATION
+    if ENABLE_ANSWER_VERIFICATION and not is_subquestion:
+        print("=" * 60)
+        print("VERIFY CONTEXT")
+        print(context[:1000])
+        print("=" * 60)
+
+        stage = time.time()
+        verification = verify_answer(question, context, answer)
+        print(f"Answer Verification Time: {time.time() - stage:.2f} sec")
+        print("Verification:", verification.get("supported"))
+
+        if (
+            ENABLE_SELF_CORRECTION
+            and not verification.get("verification_failed", False)
+            and not verification.get("supported", False)
+        ):
+            print("Verification failed support check; running self-correction...")
+            answer = normalize_answer(
+                self_correct_answer(
+                    question,
+                    context,
+                    answer,
+                    verification.get(
+                        "feedback",
+                        "Answer not supported by context.",
+                    ),
+                )
+            )
+
+            stage = time.time()
+            verification = verify_answer(question, context, answer)
+            print(f"Re-verification Time: {time.time() - stage:.2f} sec")
+            print("Verification after correction:", verification.get("supported"))
+    else:
+        print("Answer verification skipped:", "subquestion" if is_subquestion else "feature disabled")
+
+    return answer, review, reflection, verification
+
+def should_attempt_decomposition(question, query_type, intent):
+    """
+    Decide whether a question is a reasonable candidate for decomposition.
+
+    Simple factual, definition and numerical questions bypass decomposition.
+    Comparisons and questions involving multiple aspects or relationships
+    are candidates.
+    """
+
+    q = question.lower().strip()
+
+    # These types are usually answerable directly.
+    if query_type in {"factual", "definition", "numerical"}:
+        return False
+
+    # Explicit comparisons are strong candidates.
+    if intent == "comparison":
+        return True
+
+    # Look for language suggesting multiple aspects or relationships.
+    complexity_patterns = [
+        r"\bcompare\b",
+        r"\bcontrast\b",
+        r"\bdifference(?:s)? between\b",
+        r"\bsimilarities and differences\b",
+        r"\brelationship between\b",
+        r"\bhow .* affect\b",
+        r"\bhow .* influence\b",
+        r"\bimpact of .* on\b",
+        r"\btrade[- ]offs?\b",
+        r"\bpros and cons\b",
+        r"\badvantages and disadvantages\b",
+        r"\bacross\b",
+        r"\bconnect(?:ing|ed)? .* and\b",
+        r"\bcombine(?:d|s)? .* to\b",
+        r"\bmultiple\b",
+    ]
+
+    has_complexity_signal = any(
+        re.search(pattern, q)
+        for pattern in complexity_patterns
+    )
+
+    # A spanning question is a candidate only when it also has
+    # a recognizable complexity signal.
+    if query_type == "spanning" and has_complexity_signal:
+        return True
+
+    # Do not decompose a reasoning question merely because of its label.
+    if query_type == "reasoning" and has_complexity_signal:
+        return True
+
+    return False
+
 def answer_question(question, is_subquestion=False):
     global retriever
     global chat_history
     global conversation_summary
     global all_chunks
+    global pending_clarification
 
     routing_time = 0.0
     rewrite_time = 0.0
@@ -1240,21 +2558,51 @@ def answer_question(question, is_subquestion=False):
 
     try:
         # =====================
+        # HANDLE PENDING CLARIFICATION
+        # =====================
+        if ENABLE_HUMAN_CLARIFICATION and not is_subquestion and pending_clarification:
+            question = f"{pending_clarification} (Clarification: {question})"
+            pending_clarification = None
+
+        # =====================
         # PREPROCESS
         # =====================
-        question = normalize_query(question)
         question = strip_prompt_injection(question)
-        question = expand_acronyms(question)
+        question = normalize_query(question)
+
+        # =====================
+        # AMBIGUITY CHECK
+        # =====================
+        if ENABLE_HUMAN_CLARIFICATION and not is_subquestion:
+            ambiguity = detect_ambiguity(question)
+            if ambiguity.get("ambiguous"):
+                pending_clarification = question
+                clarification_msg = ambiguity.get(
+                    "clarification",
+                    "Could you please clarify your question?"
+                )
+                return {
+                    "answer": clarification_msg,
+                    "sources": [],
+                    "routing_time": 0.0,
+                    "rewrite_time": 0.0,
+                    "retrieval_time": 0.0,
+                    "generation_time": 0.0,
+                    "query_type": "clarification",
+                    "intent": "clarification",
+                    "question_source": "DOCUMENT",
+                }
 
         # =====================
         # ROUTING
         # =====================
         stage = time.time()
-        classification = classify_question(question)
+        classification = classify_question(question,include_decomposition=not is_subquestion)
 
-        question_source = classification.get("question_source", "DOCUMENT")
-        query_type = classification.get("query_type", "concept")
-        intent = classification.get("intent", "fact_lookup")
+        question_source = classification["question_source"]
+        query_type = classification["query_type"]
+        intent = classification["intent"]
+        requires_decomposition = classification.get("requires_decomposition", False)
 
         routing_time = time.time() - stage
 
@@ -1271,9 +2619,16 @@ def answer_question(question, is_subquestion=False):
             and question_source == "GENERAL"
             and not is_subquestion
         ):
+            stage = time.time()
             answer = answer_general_question(question)
+            generation_time = time.time() - stage
 
             chat_history.append((question, answer))
+
+            # NEW: Summarize older conversation turns.
+            if len(chat_history) >= 10:
+                summarize_conversation()
+                chat_history[:] = chat_history[-3:]
 
             return {
                 "answer": answer,
@@ -1281,7 +2636,7 @@ def answer_question(question, is_subquestion=False):
                 "routing_time": routing_time,
                 "rewrite_time": 0.0,
                 "retrieval_time": 0.0,
-                "generation_time": 0.0,
+                "generation_time": generation_time,
                 "query_type": query_type,
                 "intent": intent,
                 "question_source": question_source,
@@ -1304,42 +2659,130 @@ def answer_question(question, is_subquestion=False):
             }
 
         # =====================
-        # DYNAMIC K
+        # STEP 5: SUBQUESTION DECOMPOSITION
         # =====================
-        k = 5
+
+        if (
+            ENABLE_SUBQUESTION_DECOMPOSITION
+            and not is_subquestion
+            and requires_decomposition
+        ):
+            subquestions = decompose_question(question)
+
+            if len(subquestions) > 1:
+
+                print(
+                    f"Decomposed into {len(subquestions)} sub-questions:",
+                    subquestions,
+                )
+
+                sub_answers = []
+                combined_sub_sources = []
+                sub_ranked_lists = []
+                seen_sub_contents = set()
+
+                for sub_q in subquestions[:3]:
+
+                    sub_res = answer_question(
+                        sub_q,
+                        is_subquestion=True,
+                    )
+
+                    # Collect the ranked documents returned by each
+                    # subquestion's retrieval pipeline.
+                    child_ranked_docs = sub_res.get(
+                        "retrieval_ranked_docs"
+                    )
+
+                    if child_ranked_docs:
+                        sub_ranked_lists.append(child_ranked_docs)
+
+                    # Collect answers for the final synthesis.
+                    sub_answers.append(
+                        f"Q: {sub_q}\nA: {sub_res['answer']}"
+                    )
+
+                    # Accumulate pipeline timings.
+                    rewrite_time += sub_res["rewrite_time"]
+                    retrieval_time += sub_res["retrieval_time"]
+                    generation_time += sub_res["generation_time"]
+
+                    # Combine sources without duplicate chunk content.
+                    for doc in sub_res["sources"]:
+                        if doc.page_content not in seen_sub_contents:
+                            seen_sub_contents.add(doc.page_content)
+                            combined_sub_sources.append(doc)
+
+                # Generate the final answer to the original question.
+                agg_start = time.time()
+
+                final_answer = aggregate_answers(
+                    question,
+                    "\n\n".join(sub_answers),
+                )
+                final_answer = normalize_answer(final_answer)
+                generation_time += time.time() - agg_start
+
+                # Build evidence across the subquestion results, then run the
+                # quality pipeline ONCE on the final synthesized answer.
+                final_context = "\n\n".join(
+                    doc.page_content for doc in combined_sub_sources
+                )
+                evaluation_evidence = "\n\n".join(
+                    doc.page_content for doc in combined_sub_sources[:8]
+                )
+
+                qa_start = time.time()
+                final_answer, review, reflection, verification = run_answer_quality_pipeline(
+                    question,
+                    final_context,
+                    final_answer,
+                    evidence=evaluation_evidence,
+                    is_subquestion=False,
+                )
+                print(f"Final synthesized answer quality pipeline: {time.time() - qa_start:.2f} sec")
+                print("Self Evaluation Confidence:", review.get("confidence"))
+
+                # Update conversation history with the final, quality-checked answer.
+                chat_history.append((question, final_answer))
+                if len(chat_history) >= 10:
+                    summarize_conversation()
+                    chat_history[:] = chat_history[-3:]
+
+                # Merge the subquestion rankings using RRF.
+                merged_ranked_docs = merge_subquestion_rankings(sub_ranked_lists)
+
+                return {
+                    "answer": final_answer,
+                    "sources": combined_sub_sources,
+                    "retrieval_ranked_docs": merged_ranked_docs if merged_ranked_docs else None,
+                    "routing_time": routing_time,
+                    "rewrite_time": rewrite_time,
+                    "retrieval_time": retrieval_time,
+                    "generation_time": generation_time,
+                    "query_type": query_type,
+                    "intent": intent,
+                    "question_source": question_source,
+                }
 
         # =====================
         # RETRIEVAL PARAMETERS
         # =====================
-
         if query_type == "factual":
             retrieve_k = 12
             rerank_k = 3
-
-        elif query_type == "definition":
+        elif query_type in ["definition", "numerical"]:
             retrieve_k = 10
             rerank_k = 3
-
-        elif query_type == "numerical":
-            retrieve_k = 10
-            rerank_k = 3
-
-        elif query_type == "concept":
+        elif query_type in ["concept", "reasoning"]:
             retrieve_k = 15
             rerank_k = 5
-
-        elif query_type == "reasoning":
-            retrieve_k = 15
-            rerank_k = 5
-
         elif query_type == "spanning":
             retrieve_k = 18
             rerank_k = 6
-
         elif query_type == "holistic":
             retrieve_k = 20
             rerank_k = 8
-
         else:
             retrieve_k = 12
             rerank_k = 5
@@ -1350,79 +2793,94 @@ def answer_question(question, is_subquestion=False):
         # =====================
         # QUERY REWRITE
         # =====================
-        stage = time.time()
 
+        stage = time.time()
         rewritten_query = question
 
-        # Skip rewriting for very direct factual lookup questions
-        if ENABLE_REWRITING and query_type not in ["factual", "numerical"]:
+        should_rewrite = (
+            ENABLE_QUERY_REWRITE
+            and not is_subquestion
+            and classification.get(
+                "should_rewrite",
+                question_needs_rewrite_fallback(
+                    question,
+                    classification,
+                ),
+            )
+        )
+
+        print("\n========== QUERY REWRITE ==========")
+        print("ENABLE_QUERY_REWRITE:", ENABLE_QUERY_REWRITE)
+        print("is_subquestion:", is_subquestion)
+        print("query_type:", repr(query_type))
+        print("DECIDER SHOULD REWRITE:", should_rewrite)
+
+        if should_rewrite:
+            print("[REWRITE] Calling Qwen rewrite model...")
+
             rewritten_query = rewrite_query(question)
+
+            if not rewritten_query or not rewritten_query.strip():
+                rewritten_query = question
+                print("[REWRITE] Empty response; using original question.")
+            else:
+                rewritten_query = rewritten_query.strip()
+
+        else:
+            print("[REWRITE] Skipped by routing decision.")
+
+        rewrite_time = time.time() - stage
 
         print("=" * 60)
         print("ORIGINAL:", question)
         print("REWRITTEN:", rewritten_query)
-        print("=" * 60)
-
-        rewrite_time = time.time() - stage
         print(f"Rewrite Time: {rewrite_time:.2f} sec")
+        print("=" * 60)
 
         # =====================
         # RETRIEVAL
         # =====================
-
         stage = time.time()
-
         queries = [rewritten_query]
 
         if (
             ENABLE_MULTI_QUERY
+            and not is_subquestion
             and all_chunks is not None
             and len(all_chunks) > 10
         ):
-            queries = generate_search_queries(rewritten_query)
+            generated_queries = generate_search_queries(rewritten_query)
+            if generated_queries:
+                queries = generated_queries
 
         if not queries:
-            queries = [rewritten_query]
+            queries = [rewritten_query or question]
+
+        print("\n========== RETRIEVAL ==========")
+        print("Search queries:", queries)
 
         all_docs = []
+        seen_contents = set()
 
         for query in queries:
-
-            if query_type in ["factual", "numerical", "definition"]:
-                retrieve_k = 12
-            else:
-                retrieve_k = 10
+            if not query or not query.strip():
+                continue
 
             retriever.search_kwargs["k"] = retrieve_k
-
             vector_docs = retriever.invoke(query)
 
             bm25_k = max(5, retrieve_k // 2)
             bm25_docs = bm25_search(query, top_k=bm25_k)
+            fused_docs = reciprocal_rank_fusion(vector_docs, bm25_docs)
 
-            print("=" * 60)
-            print("Vector Docs:", len(vector_docs))
-            print("BM25 Docs:", len(bm25_docs))
-            print("=" * 60)
+            for doc in fused_docs:
+                if doc.page_content not in seen_contents:
+                    seen_contents.add(doc.page_content)
+                    all_docs.append(doc)
 
-            combined_docs = reciprocal_rank_fusion(vector_docs,bm25_docs)
-
-            print("=" * 60)
-            print("RRF TOP CHUNKS")
-            print("=" * 60)
-
-            for i, doc in enumerate(combined_docs[:5]):
-                print(f"\nChunk {i+1}")
-                print(doc.page_content[:200])
-
-            all_docs.extend(combined_docs)
-
-        # =====================
-        # OPTIONAL NEIGHBOR/PARENT EXPANSION
-        # =====================
-        if ENABLE_PARENT_RETRIEVAL and query_type in ["holistic", "spanning", "analysis"]:
-            print("Using Parent Retrieval")
-            combined_docs = expand_to_parent_docs(combined_docs)
+        # Always initialize before reranking or downstream access.
+        combined_docs = list(all_docs)
+        print("Vector + BM25 fused documents:", len(combined_docs))
 
         # =====================
         # RERANK
@@ -1431,123 +2889,158 @@ def answer_question(question, is_subquestion=False):
             combined_docs = rerank_documents(
                 question,
                 combined_docs,
-                top_k=rerank_k
+                top_k=rerank_k,
             )
+
+        if combined_docs:
             print_retrieval_debug(combined_docs)
             print("\nTOP RETRIEVED CHUNK")
             print(combined_docs[0].page_content[:500])
-
-        if ENABLE_PARENT_RETRIEVAL and query_type in ["holistic", "spanning", "analysis"]:
-            combined_docs = expand_neighbor_chunks(combined_docs)
-
-        print("After Reranking:", len(combined_docs))
-
-        # =====================
-        # DOCUMENT FILTER
-        # =====================
-
-        print("=" * 60)
-        print("Combined Docs:", len(combined_docs))
-
-        if combined_docs:
-            print("\nFIRST CHUNK:")
-            print(combined_docs[0].page_content[:500])
         else:
-            print("NO DOCUMENTS RETRIEVED")
-        print("=" * 60)
+            print("[RETRIEVAL] No documents were retrieved.")
+
+        # Adaptive context length by query type.
+        if query_type in ["factual", "definition", "numerical"]:
+            combined_docs = combined_docs[:3]
+        elif query_type in ["concept", "reasoning"]:
+            combined_docs = combined_docs[:5]
+        elif query_type in ["spanning", "holistic"]:
+            combined_docs = combined_docs[:8]
+
+        # =====================
+        # COVERAGE RESCUE
+        # =====================
+        if (
+            question_source == "DOCUMENT"
+            and query_type in ["spanning", "holistic", "reasoning"]
+        ):
+            combined_docs = rescue_missing_evidence(
+                question,
+                combined_docs,
+                max_extra=RETRIEVAL_RESCUE_MAX_EXTRA,
+            )
+            print(
+                "[RETRIEVAL TRACE] Documents after coverage rescue:",
+                len(combined_docs),
+            )
+
+        # Snapshot ranked results before context expansion for evaluation.
+        ranked_docs_for_eval = list(combined_docs)
+
+        # =====================
+        # OPTIONAL NEIGHBOR/PARENT EXPANSION
+        # =====================
+        if ENABLE_PARENT_RETRIEVAL and (
+            query_type in ["holistic", "spanning"] or intent == "analysis"
+        ):
+            print("Using Neighbor & Parent Retrieval")
+            combined_docs = expand_neighbor_chunks(combined_docs)
+            combined_docs = expand_to_parent_docs(combined_docs)
+
+        retrieval_time = time.time() - stage
+        print(f"Retrieval Time: {retrieval_time:.2f} sec")
+        print("After Reranking/Expansion:", len(combined_docs))
+
+        # =====================
+        # EMPTY RETRIEVAL GUARD
+        # =====================
+        if not combined_docs:
+            answer = "Not found in document."
+            if not is_subquestion:
+                chat_history.append((question, answer))
+
+            return {
+                "answer": answer,
+                "sources": [],
+                "retrieval_ranked_docs": [],
+                "routing_time": routing_time,
+                "rewrite_time": rewrite_time,
+                "retrieval_time": retrieval_time,
+                "generation_time": 0.0,
+                "query_type": query_type,
+                "intent": intent,
+                "question_source": question_source,
+            }
 
         # =====================
         # CONTEXT
         # =====================
-        context = "\n\n".join(doc.page_content for doc in combined_docs)
-
-        print("=" * 60)
-        print("Context BEFORE compression:", len(context))
-        print(context[:500])
-        print("=" * 60)
-
-        if (
-            ENABLE_CONTEXT_COMPRESSION
-            and query_type in ["holistic", "analysis", "spanning"]
-            and len(context) > 6000
-        ):
-            print("Compressing Context...")
-            context = compress_context(question, combined_docs)
-            print("=" * 60)
-            print("Context AFTER compression:", len(context))
-            print(context[:500])
-            print("=" * 60)
-
-        # Adaptive context length by query type
-        if query_type in ["factual", "definition", "numerical"]:
-            combined_docs = combined_docs[:3]
-
-        elif query_type in ["concept", "reasoning"]:
-            combined_docs = combined_docs[:5]
-
-        elif query_type in ["spanning", "holistic"]:
-            combined_docs = combined_docs[:8]
-
+        # Build context from the retrieved documents
         context = "\n\n".join(
-            doc.page_content
-            for doc in combined_docs
+            doc.page_content for doc in combined_docs
         )
 
+        # Preserve the original context BEFORE compression
+        original_context = context
+
+        print("Context BEFORE compression:", len(original_context))
+
+        # Compress only when the context exceeds the threshold
+        if len(context) > 6000:
+            compressed_context = compress_context(question, combined_docs)
+
+            # Preserve relevant evidence that compression may have removed
+            context = preserve_query_evidence(
+                question,
+                original_context,
+                compressed_context
+            )
+
+            print("Context AFTER compression:", len(context))
+        else:
+            print("Context compression skipped; context is within threshold.")
+            
         # =====================
         # HISTORY
         # =====================
         history_text = ""
+        for q, a in chat_history[-3:]:
+            history_text += f"\nUser: {q}\nAssistant: {a}\n"
 
         # =====================
-        # NORMAL BRANCH
+        # STEP 6: ANSWER GENERATION
         # =====================
         print("ENTERED NORMAL BRANCH")
 
-        prompt = f"""
+        prompt = f"""You are an Expert Retrieval-Augmented Generation (RAG) Synthesis Engine.
 
-    You are a Retrieval-Augmented Generation (RAG) assistant.
+        <objective>
+        Answer the User Question accurately, directly, and concisely using ONLY the provided Retrieved Context.
+        </objective>
 
-    Answer ONLY using the retrieved context below.
+        <core_principles>
+        1. Strict Grounding: Base every statement strictly on the Retrieved Context. Do NOT use prior outside knowledge, assumptions, or extrapolations.
+        2. Multi-Chunk Reasoning: If answering the question requires combining facts, metrics, or relationships across multiple retrieved passages, synthesize them seamlessly.
+        3. Exact Fidelity: Preserve all proper nouns, technical terms, numbers, percentages, units, equations, code identifiers, and dates exactly as they appear in the context.
+        4. Adaptive Depth:
+           - For factual, numerical, or definition queries: Provide a direct, tight, and exact answer.
+           - For concept, reasoning, spanning, or holistic queries: Provide a clear, complete, and well-organized synthesis covering all relevant points in the context.
+        5. No Meta-Talk: Never mention "based on the context", "according to the provided text", or explain your internal reasoning steps. Lead immediately with the answer.
+        6. Grounded Abstention: Reply with the exact phrase "Not found in document." ONLY when the Retrieved Context genuinely lacks the information required to answer the question.
+        </core_principles>
 
-    If the answer is explicitly present, answer it directly.
+        <query_metadata>
+        Question Type: {query_type}
+        User Intent: {intent}
+        </query_metadata>
 
-    If the answer requires combining two or more retrieved facts, combine them.
+        <conversation_context>
+        Conversation Summary:
+        {conversation_summary}
 
-    Do NOT use outside knowledge.
+        Recent History:
+        {history_text}
+        </conversation_context>
 
-    Reply exactly "Not found in document." ONLY when the retrieved context truly does not contain enough information.
+        <retrieved_context>
+        {context}
+        </retrieved_context>
 
-    Rules:
+        <question>
+        {question}
+        </question>
 
-    - Preserve names exactly.
-    - Preserve numbers exactly.
-    - Preserve units exactly.
-    - Preserve dates exactly.
-    - Never invent information.
-    - Never explain your reasoning.
-    - Never mention the context.
-    - Return concise answers.
-
-    Question Type:
-    {query_type}
-
-    Intent:
-    {intent}
-
-    Conversation Summary:
-    {conversation_summary}
-
-    Recent History:
-    {history_text}
-
-    Retrieved Context:
-    {context}
-
-    Question:
-    {question}
-
-    Answer:
-    """
+        Answer:"""
 
         start = time.time()
 
@@ -1557,70 +3050,33 @@ def answer_question(question, is_subquestion=False):
         generation_time = time.time() - start
         print(f"Generation Time: {generation_time:.2f} sec")
 
-        if ENABLE_SELF_REFLECTION:
-            stage = time.time()
-
-            evidence = "\n\n".join(
-                doc.page_content
-                for doc in combined_docs[:2]
-            )
-
-            review = self_evaluate(
-                question,
-                evidence,
-                answer
-            )
-
-            print(f"Self Evaluation Time: {time.time() - stage:.2f} sec")
-        else:
-            review = {
-                "supported": True,
-                "complete": True,
-                "confidence": 10,
-                "feedback": ""
-            }
-
-        if ENABLE_SELF_CORRECTION and review["confidence"] < 7:
-            answer = self_correct_answer(
-                question,
-                context,
-                answer,
-                review["feedback"]
-            )
-            review = self_evaluate(
-                question,
-                context,
-                answer
-            )
-
-        if ENABLE_ANSWER_VERIFICATION:
-            print("=" * 60)
-            print("VERIFY CONTEXT")
-            print(context[:1000])
-            print("=" * 60)
-
-            verification = verify_answer(
-                question,
-                context,
-                answer
-            )
-
-            print("Verification:", verification["supported"])
+        # =====================
+        # ANSWER QUALITY PIPELINE
+        # =====================
+        evidence = "\n\n".join(doc.page_content for doc in combined_docs[:2])
+        answer, review, reflection, verification = run_answer_quality_pipeline(
+            question,
+            context,
+            answer,
+            evidence=evidence,
+            is_subquestion=is_subquestion,
+        )
 
         llm_time = time.time() - start
-
         print(f"LLM Time: {llm_time:.2f} sec")
-        print("Self Evaluation Confidence:", review["confidence"])
+        print("Self Evaluation Confidence:", review.get("confidence"))
 
-        chat_history.append((question, answer))
+        if not is_subquestion:
+            chat_history.append((question, answer))
 
-        if len(chat_history) >= 10:
-            summarize_conversation()
-            chat_history = chat_history[-3:]
+            if len(chat_history) >= 10:
+                summarize_conversation()
+                chat_history = chat_history[-3:]
 
         return {
             "answer": answer,
             "sources": combined_docs,
+            "retrieval_ranked_docs": ranked_docs_for_eval,
             "routing_time": routing_time,
             "rewrite_time": rewrite_time,
             "retrieval_time": retrieval_time,
@@ -1638,10 +3094,11 @@ def answer_question(question, is_subquestion=False):
         return {
             "answer": "Answer Generation Failed",
             "sources": [],
-            "routing_time": 0,
-            "rewrite_time": 0,
-            "retrieval_time": 0,
-            "generation_time": 0,
+            "retrieval_ranked_docs": [],
+            "routing_time": 0.0,
+            "rewrite_time": 0.0,
+            "retrieval_time": 0.0,
+            "generation_time": 0.0,
             "query_type": "",
             "intent": "",
             "question_source": "",
@@ -1656,8 +3113,7 @@ def normalize_answer(answer):
 
     replacements = {
         "Fast API": "FastAPI",
-        "Fast Api": "FastAPI",
-        "500+": "500",
+        "Fast Api": "FastAPI", 
         "Github": "GitHub",
         "Javascript": "JavaScript",
         "Node Js": "Node.js",
@@ -1673,28 +3129,239 @@ def normalize_answer(answer):
 
     return answer.strip()
 
+# ============================================================
+# RETRIEVAL COVERAGE RESCUE
+# ============================================================
+
+RETRIEVAL_RESCUE_MAX_EXTRA = 4
+
+def extract_query_anchors(question):
+    """
+    Extract meaningful query terms for evidence-coverage checks.
+
+    This is domain-independent: it does not target any specific
+    subject, document, or technical concept.
+    """
+
+    stopwords = {
+        "the", "a", "an", "and", "or", "but", "if", "then",
+        "how", "what", "why", "when", "where", "who", "which",
+        "explain", "describe", "discuss", "tell", "show",
+        "using", "according", "uploaded", "document", "notes",
+        "document's", "does", "do", "is", "are", "was", "were",
+        "be", "been", "being", "to", "of", "in", "on", "at",
+        "for", "from", "with", "by", "as", "into", "through",
+        "this", "that", "these", "those", "it", "its",
+        "can", "could", "would", "should", "may", "might",
+        "have", "has", "had", "their", "there", "they",
+        "used", "use", "using", "support", "supports",
+        "work", "works", "affect", "affects", "lead", "leads",
+    }
+
+    words = re.findall(
+        r"\b[a-zA-Z][a-zA-Z0-9_-]*\b",
+        question.lower()
+    )
+
+    # Keep distinctive terms, including technical vocabulary.
+    anchors = {
+        word for word in words
+        if len(word) >= 4 and word not in stopwords
+    }
+
+    return anchors
+
+def rescue_missing_evidence(question, docs, max_extra=None):
+    """
+    Recover relevant chunks from all_chunks when the initial
+    ranked list may not cover important terms in the question.
+
+    Existing ranked documents retain priority. Additional chunks
+    are appended, not substituted for the original results.
+    """
+
+    if max_extra is None:
+        max_extra = RETRIEVAL_RESCUE_MAX_EXTRA
+
+    if not all_chunks or not docs:
+        return docs
+
+    anchors = extract_query_anchors(question)
+
+    if not anchors:
+        return docs
+
+    existing_keys = set()
+
+    for doc in docs:
+        metadata = getattr(doc, "metadata", {}) or {}
+
+        filename = (
+            metadata.get("filename")
+            or metadata.get("document_name")
+            or metadata.get("source")
+            or ""
+        )
+
+        page = metadata.get("page", "")
+        chunk_index = metadata.get("chunk_index", "")
+
+        existing_keys.add(
+            (
+                os.path.basename(str(filename)).casefold(),
+                str(page),
+                str(chunk_index),
+            )
+        )
+
+    candidates = []
+
+    for chunk in all_chunks:
+        metadata = getattr(chunk, "metadata", {}) or {}
+
+        filename = (
+            metadata.get("filename")
+            or metadata.get("document_name")
+            or metadata.get("source")
+            or ""
+        )
+
+        key = (
+            os.path.basename(str(filename)).casefold(),
+            str(metadata.get("page", "")),
+            str(metadata.get("chunk_index", "")),
+        )
+
+        if key in existing_keys:
+            continue
+
+        content = (chunk.page_content or "").lower()
+
+        if not content.strip():
+            continue
+
+        # Count distinctive query terms present in the chunk.
+        matched_anchors = {
+            anchor
+            for anchor in anchors
+            if re.search(
+                rf"(?<![a-zA-Z0-9_]){re.escape(anchor)}"
+                rf"(?![a-zA-Z0-9_])",
+                content
+            )
+        }
+
+        # Require meaningful overlap rather than adding unrelated
+        # chunks based on one generic word.
+        if len(matched_anchors) < 2:
+            continue
+
+        score = len(matched_anchors) / len(anchors)
+
+        # Favor chunks covering several query concepts.
+        candidates.append(
+            (
+                score,
+                len(matched_anchors),
+                chunk,
+                key,
+                matched_anchors,
+            )
+        )
+
+    candidates.sort(
+        key=lambda item: (item[0], item[1]),
+        reverse=True
+    )
+
+    rescued = []
+
+    for score, match_count, chunk, key, matched in candidates[:max_extra]:
+        rescued.append(chunk)
+        existing_keys.add(key)
+
+        print(
+            "[COVERAGE RESCUE] "
+            f"File={key[0]} | "
+            f"Page={key[1]} | "
+            f"Chunk={key[2]} | "
+            f"Matched={sorted(matched)}"
+        )
+
+    if rescued:
+        print(
+            f"[COVERAGE RESCUE] Added {len(rescued)} "
+            "additional evidence chunks."
+        )
+    else:
+        print("[COVERAGE RESCUE] No additional chunks selected.")
+
+    return docs + rescued
+
 def expand_neighbor_chunks(docs):
+    """
+    Expand selected chunks with adjacent chunks from the same
+    source document.
+
+    Neighbor expansion may cross PDF page boundaries, but must
+    never cross into a different uploaded file.
+    """
 
     expanded = []
     seen = set()
 
+    if not all_chunks:
+        return docs
+
     for doc in docs:
+        metadata = getattr(doc, "metadata", {}) or {}
 
-        idx = doc.metadata["chunk_index"]
+        idx = metadata.get("chunk_index")
 
+        source_filename = (
+            metadata.get("filename")
+            or metadata.get("document_name")
+            or metadata.get("source")
+            or ""
+        )
+
+        source_filename = os.path.basename(
+            str(source_filename)
+        ).casefold()
+
+        if not isinstance(idx, int):
+            continue
+
+        # Include the selected chunk and its immediate neighbors.
         for offset in [-1, 0, 1]:
-
             new_idx = idx + offset
 
-            if (
-                0 <= new_idx < len(all_chunks)
-                and new_idx not in seen
-            ):
+            if not (0 <= new_idx < len(all_chunks)):
+                continue
 
-                expanded.append(
-                    all_chunks[new_idx]
-                )
+            candidate = all_chunks[new_idx]
 
+            candidate_metadata = (
+                getattr(candidate, "metadata", {}) or {}
+            )
+
+            candidate_filename = (
+                candidate_metadata.get("filename")
+                or candidate_metadata.get("document_name")
+                or candidate_metadata.get("source")
+                or ""
+            )
+
+            candidate_filename = os.path.basename(
+                str(candidate_filename)
+            ).casefold()
+
+            # Do not cross between separate uploaded documents.
+            if candidate_filename != source_filename:
+                continue
+
+            if new_idx not in seen:
+                expanded.append(candidate)
                 seen.add(new_idx)
 
     return expanded
@@ -1720,24 +3387,34 @@ def detect_section(text):
 @lru_cache(maxsize=512)
 def generate_search_queries(question):
     print("MULTI QUERY CALLED")
-    prompt = f"""
-    Generate 3 different search queries
-    for retrieving information.
+    prompt = f"""You are a Search Query Expansion Specialist for a Hybrid (Vector + BM25) Retrieval System.
 
-    Question:
+    <task>
+    Generate 3 distinct, complementary search queries to maximize recall for the User Question:
+    1. A keyword-dense lexical query preserving exact technical terms, entities, and nouns (optimized for BM25).
+    2. A natural-language semantic paraphrase capturing the core intent (optimized for dense vector embeddings).
+    3. A broader contextual query targeting headers, related concepts, or section terminology where the answer would appear.
+    </task>
+
+    <rules>
+    - Return exactly 3 queries, one per line.
+    - Do NOT include numbering (1., 2., 3.), bullet points, quotes, or explanations.
+    - Preserve all specific entity names, numbers, and domain terms from the original question.
+    </rules>
+
+    <question>
     {question}
+    </question>
 
-    Return one query per line.
-    """
+    Search Queries:"""
 
     response = call_llm(
         task="multi_query",
         prompt=prompt
     )
-    text = response
     queries = [
-        q.strip()
-        for q in text.split("\n")
+        re.sub(r"^\s*(?:[\d]+[\.\)\-]|[\-\*•])\s*", "", q).strip().strip('"').strip("'")
+        for q in response.split("\n")
         if q.strip()
     ]
 
@@ -1765,24 +3442,47 @@ def postprocess_answer(answer):
     return answer
 
 def decompose_question(question):
-
     prompt = f"""
-    Break this question into
-    independent sub-questions.
+    Decide whether this question needs multiple retrieval steps.
+
+    Rules:
+    - If one focused retrieval can answer it, return the original
+        question unchanged on one line.
+    - Otherwise, divide it into 2 or 3 short, self-contained
+        questions that collectively cover every requested part.
+    - Use no more than 3 lines.
+    - Return questions only: no reasoning, headings, numbering,
+        bullets, or explanations.
 
     Question:
     {question}
 
-    Return one per line.
+    Output:
     """
 
-    response = local_llm.invoke(prompt)
+    response = call_llm(
+        task="subquestion_detection",
+        prompt=prompt,
+    )
 
-    return [
-        q.strip()
-        for q in response.content.split("\n")
-        if q.strip()
+    subquestions = [
+        re.sub(
+            r"^\s*(?:\d+[\.\)\-]|[\-\*•])\s*",
+            "",
+            line,
+        ).strip()
+        for line in response.splitlines()
+        if line.strip()
     ]
+
+    # Fail safely: never return an empty decomposition.
+    if len(subquestions) <= 1:
+        return [question]
+
+    # Remove duplicate subquestions while preserving order.
+    unique_subquestions = list(dict.fromkeys(subquestions))
+
+    return unique_subquestions[:3]
 
 def load_test_set(filepath):
 
@@ -1795,48 +3495,307 @@ def load_test_set(filepath):
 
     return test_questions
 
-def evaluate_retrieval(item, retrieved_docs):
+def _canonical_filename(value):
+    """Normalize a filename from Windows or POSIX paths."""
 
-    keywords = item["keywords"]
+    if value is None:
+        return ""
 
-    retrieved_text = " ".join(
-        doc.page_content.lower()
-        for doc in retrieved_docs
+    return re.split(r"[\\/]", str(value))[-1].strip().casefold()
+
+def _doc_source_key(doc):
+    """
+    Return (normalized_filename, one_based_page_number).
+
+    PyPDFLoader stores page numbers as zero-based indices.
+    Test-set annotations use human-readable, one-based pages.
+    """
+
+    metadata = getattr(doc, "metadata", {}) or {}
+
+    filename = (
+        metadata.get("filename")
+        or metadata.get("document_name")
+        or metadata.get("source")
+        or ""
     )
 
-    matched = 0
+    page = metadata.get("page")
 
-    for keyword in keywords:
+    if page is not None:
+        try:
+            page = str(int(page) + 1)
+        except (TypeError, ValueError):
+            page = str(page).strip()
 
-        if keyword.lower() in retrieved_text:
-            matched += 1
+    return _canonical_filename(filename), page
 
-    coverage = matched / len(keywords)
+def _gold_source_keys(relevant_sources):
+    """
+    Parse relevant_sources from test.json.
 
-    reciprocal_rank = 0
+    Example:
+    [
+        {"filename": "manual.pdf", "page": 3},
+        {"filename": "manual.pdf", "page": 7}
+    ]
 
-    for rank, doc in enumerate(
-        retrieved_docs,
-        start=1
-    ):
+    page=null means that the entire file is relevant.
+    """
 
-        text = doc.page_content.lower()
+    keys = set()
 
-        if any(
-            keyword.lower() in text
+    for source in relevant_sources or []:
+
+        if not isinstance(source, dict):
+            continue
+
+        if not source.get("filename"):
+            continue
+
+        filename = _canonical_filename(
+            source.get("filename")
+        )
+
+        page = source.get("page")
+
+        if page is None or page == "":
+            page = None
+        else:
+            page = str(page).strip()
+
+        if filename:
+            keys.add((filename, page))
+
+    return keys
+
+def _doc_matches_gold_source(doc, gold_keys):
+    """Check whether a retrieved document matches an annotated source."""
+
+    filename, page = _doc_source_key(doc)
+
+    if not filename:
+        return False
+
+    # Match a specific page or a whole-file annotation.
+    return (
+        (filename, page) in gold_keys
+        or (filename, None) in gold_keys
+    )
+
+def evaluate_retrieval(item, retrieved_docs, ranked_docs=None, k=3):
+    """
+    Calculate keyword-based proxies and, when ground-truth labels
+    are available, standard document-level retrieval metrics.
+
+    Keyword metrics use the existing test.json 'keywords' field.
+    Standard ranking metrics require 'relevant_sources'.
+    """
+
+    retrieved_docs = retrieved_docs or []
+
+    keywords = item.get("keywords", []) or []
+
+    keywords = [
+        str(keyword).strip().casefold()
+        for keyword in keywords
+        if str(keyword).strip()
+    ]
+
+    ranked_docs_available = ranked_docs is not None
+
+    rank_docs = (
+        list(ranked_docs)
+        if ranked_docs_available
+        else []
+    )
+
+    # --------------------------------------------------------
+    # 1. KEYWORD METRICS
+    # --------------------------------------------------------
+
+    keyword_coverage = None
+    keyword_recall_at_k = None
+    keyword_mrr = None
+
+    if keywords:
+
+        all_retrieved_text = " ".join(
+            str(doc.page_content).casefold()
+            for doc in retrieved_docs
+        )
+
+        found_keywords = {
+            keyword
             for keyword in keywords
+            if keyword in all_retrieved_text
+        }
+
+        keyword_coverage = (
+            len(found_keywords) / len(keywords)
+        )
+
+        if ranked_docs_available:
+
+            top_k_text = " ".join(
+                str(doc.page_content).casefold()
+                for doc in rank_docs[:k]
+            )
+
+            found_top_k = {
+                keyword
+                for keyword in keywords
+                if keyword in top_k_text
+            }
+
+            keyword_recall_at_k = (
+                len(found_top_k) / len(keywords)
+            )
+
+            keyword_mrr = 0.0
+
+            for rank, doc in enumerate(
+                rank_docs[:k], start=1
+            ):
+
+                text = str(doc.page_content).casefold()
+
+                if any(
+                    keyword in text
+                    for keyword in keywords
+                ):
+                    keyword_mrr = 1.0 / rank
+                    break
+
+    # --------------------------------------------------------
+    # 2. GROUND-TRUTH DOCUMENT METRICS
+    # --------------------------------------------------------
+
+    gold_keys = _gold_source_keys(
+        item.get("relevant_sources", [])
+    )
+
+    ground_truth_available = (
+        bool(gold_keys)
+        and ranked_docs_available
+    )
+
+    precision_at_k = None
+    recall_at_k = None
+    mrr_at_k = None
+    ndcg_at_k = None
+
+    if ground_truth_available:
+
+        # Deduplicate ranked results at the annotated source level.
+        # Otherwise several chunks from one page could inflate scores.
+
+        unique_ranked_docs = []
+        seen_source_keys = set()
+
+        for doc in rank_docs:
+
+            filename, page = _doc_source_key(doc)
+
+            if not filename:
+                continue
+
+            source_key = (
+                (filename, None)
+                if (filename, None) in gold_keys
+                else (filename, page)
+            )
+
+            if source_key not in seen_source_keys:
+                seen_source_keys.add(source_key)
+                unique_ranked_docs.append(doc)
+
+        top_k_docs = unique_ranked_docs[:k]
+
+        relevance = [
+            1 if _doc_matches_gold_source(doc, gold_keys)
+            else 0
+            for doc in top_k_docs
+        ]
+
+        # Precision@K: relevant results divided by K.
+        precision_at_k = (
+            sum(relevance) / k
+            if k > 0
+            else None
+        )
+
+        # Recall@K: annotated relevant sources retrieved
+        # divided by the total annotated relevant sources.
+
+        retrieved_gold = set()
+
+        for doc in top_k_docs:
+
+            if _doc_matches_gold_source(doc, gold_keys):
+
+                filename, page = _doc_source_key(doc)
+
+                if (filename, None) in gold_keys:
+                    retrieved_gold.add((filename, None))
+                else:
+                    retrieved_gold.add((filename, page))
+
+        recall_at_k = (
+            len(retrieved_gold.intersection(gold_keys))
+            / len(gold_keys)
+        )
+
+        # MRR@K: reciprocal rank of the first relevant result.
+        mrr_at_k = 0.0
+
+        for rank, is_relevant in enumerate(
+            relevance, start=1
         ):
 
-            reciprocal_rank = 1 / rank
+            if is_relevant:
+                mrr_at_k = 1.0 / rank
+                break
 
-            break
+        # NDCG@K with binary relevance.
+        dcg = sum(
+            rel / math.log2(rank + 1)
+            for rank, rel in enumerate(
+                relevance, start=1
+            )
+        )
 
-    recall = matched > 0
+        ideal_relevance = [
+            1
+        ] * min(len(gold_keys), k)
+
+        idcg = sum(
+            rel / math.log2(rank + 1)
+            for rank, rel in enumerate(
+                ideal_relevance, start=1
+            )
+        )
+
+        ndcg_at_k = (
+            dcg / idcg
+            if idcg
+            else 0.0
+        )
 
     return {
-        "coverage": coverage,
-        "mrr": reciprocal_rank,
-        "recall": recall
+        "keyword_annotated": bool(keywords),
+        "keyword_rank_metrics_available": (
+            bool(keywords) and ranked_docs_available
+        ),
+        "keyword_coverage": keyword_coverage,
+        "keyword_recall_at_k": keyword_recall_at_k,
+        "keyword_mrr": keyword_mrr,
+        "ground_truth_available": ground_truth_available,
+        "precision_at_k": precision_at_k,
+        "recall_at_k": recall_at_k,
+        "mrr_at_k": mrr_at_k,
+        "ndcg_at_k": ndcg_at_k,
+        "k": k,
     }
 
 def _extract_json_object(text: str) -> dict:
@@ -1852,63 +3811,61 @@ def _extract_json_object(text: str) -> dict:
             raise
         return json.loads(match.group(0))
 
-def judge_answer(question: str,reference_answer: str,generated_answer: str) -> dict:
+def judge_answer(question: str, reference_answer: str, generated_answer: str) -> dict:
+    prompt = f"""You are an Expert, Impartial Evaluation Judge for Retrieval-Augmented Generation (RAG) benchmarks.
 
-    prompt = f"""
-    You are a strict evaluation judge.
+    <task>
+    Evaluate the Generated Answer by comparing it against the Question and the Reference Answer across three criteria: Accuracy, Completeness, and Relevance.
+    </task>
 
-    Question:
+    <evaluation_principles>
+    1. Semantic Equivalence: Judge based on factual and semantic alignment, NOT surface-level wording. Do not penalize the Generated Answer for valid paraphrasing, formatting differences, or concise phrasing as long as the core facts, entities, and numbers match the Reference Answer.
+    2. Additional Grounded Detail: Do not penalize the Generated Answer if it includes helpful, accurate supporting context alongside the core reference facts, provided it directly answers the question without contradiction.
+    3. Numerical & Entity Strictness: Penalize heavily if numbers, units, dates, polarity (yes/no), or named entities contradict the Reference Answer.
+    </evaluation_principles>
+
+    <scoring_rubric>
+    - accuracy (0-10): Factual correctness and agreement with the Reference Answer (10 = factually identical/equivalent; 5 = partially accurate or minor factual slip; 0 = completely wrong, hallucinated, or falsely states "Not found in document.").
+    - completeness (0-10): Coverage of all essential key points and figures present in the Reference Answer (10 = all key points covered; 5 = misses roughly half of the key points; 0 = misses all key points).
+    - relevance (0-10): How directly and cleanly the Generated Answer addresses the Question (10 = direct, focused answer; 5 = tangential or buried in fluff; 0 = off-topic).
+    </scoring_rubric>
+
+    <question>
     {question}
+    </question>
 
-    Reference Answer:
+    <reference_answer>
     {reference_answer}
+    </reference_answer>
 
-    Generated Answer:
+    <generated_answer>
     {generated_answer}
+    </generated_answer>
 
-    Scoring Rules:
-
-    10 = Perfect
-
-    9 = Excellent
-
-    8 = Very Good
-
-    7 = Good
-
-    6 = Acceptable
-
-    5 = Partially Correct
-
-    4 = Weak
-
-    3 = Poor
-
-    2 = Very Poor
-
-    1 = Completely Incorrect
-
-    0 = No Answer
-
-    Return ONLY JSON:
-
+    <output_contract>
+    Return ONLY a single valid JSON object (no markdown fences, no commentary):
     {{
-        "accuracy": 0-10,
-        "completeness": 0-10,
-        "relevance": 0-10,
-        "feedback": "short explanation"
+        "accuracy": 10,
+        "completeness": 10,
+        "relevance": 10,
+        "feedback": "brief justification of the scores"
     }}
-    """
-    
+    </output_contract>"""
 
     response = call_llm(
         task="llm_judge",
         prompt=prompt
     )
-    
-    content = response.strip()
 
+    content = response.strip()
     result = _extract_json_object(content)
+
+    result = {
+        "accuracy": float(result.get("accuracy", 0)),
+        "completeness": float(result.get("completeness", 0)),
+        "relevance": float(result.get("relevance", 0)),
+        "feedback": str(result.get("feedback", "")),
+    }
 
     print("\nRAW JUDGE JSON")
     print(result)
@@ -1918,20 +3875,42 @@ def judge_answer(question: str,reference_answer: str,generated_answer: str) -> d
 total_response_time = 0
 
 def evaluate():
-    ENABLE_HUMAN_CLARIFICATION = False
+    
+    global ENABLE_HUMAN_CLARIFICATION
     global conversation_summary
+    global cost_audit_log
 
-    test_questions = load_test_set(
-        "test.json"
-    )
+    # Start a clean ledger for this benchmark run.
+    cost_audit_log.clear()
+    export_cost_audit()
+    
+    ENABLE_HUMAN_CLARIFICATION = False
+
+    test_questions = load_test_set("test.json")
+    if not test_questions:
+        print("No test questions loaded.")
+        return False
 
     conversation_summary = ""
     chat_history.clear()
 
     correct = 0
-    total_coverage = 0
-    total_mrr = 0
-    total_recall = 0
+
+    # Keyword-based metrics
+    total_keyword_coverage = 0.0
+    keyword_annotated_questions = 0
+
+    total_keyword_recall_at_k = 0.0
+    total_keyword_mrr = 0.0
+    keyword_ranked_questions = 0
+
+    # Ground-truth document-level metrics
+    total_precision_at_k = 0.0
+    total_recall_at_k = 0.0
+    total_mrr_at_k = 0.0
+    total_ndcg_at_k = 0.0
+
+    relevance_annotated_questions = 0
 
     total_judge_accuracy = 0
     total_judge_completeness = 0
@@ -1941,21 +3920,25 @@ def evaluate():
 
     category_stats = {}
     detailed_results = []
-    for item in test_questions:
 
+
+    processed_question_count = 0
+    for question_index, item in enumerate(test_questions, start=1):
+        processed_question_count += 1
+
+        print(
+            f"\n[BENCHMARK] Question "
+            f"{question_index}/{len(test_questions)}"
+        )
+        print(f"[BENCHMARK] Question text: {item['question']}")
         start = time.time()
-
         result = answer_question(item["question"])
+        response_time = time.time() - start
+
+        
 
         generated_answer = result["answer"]
         combined_docs = result["sources"]
-
-        response_time = (
-            result["routing_time"]
-            + result["rewrite_time"]
-            + result["retrieval_time"]
-            + result["generation_time"]
-        )
 
         routing_time = result["routing_time"]
         rewrite_time = result["rewrite_time"]
@@ -1966,15 +3949,13 @@ def evaluate():
         intent = result["intent"]
         question_source = result["question_source"]
 
-        response_time = time.time() - start
-        
         total_response_time += response_time
-        
+
         print("\nAFTER answer_question()")
         print(repr(generated_answer))
 
         chat_history.clear()
-        
+
         try:
             print("\nBEFORE JUDGE")
             print(repr(generated_answer))
@@ -1984,26 +3965,20 @@ def evaluate():
                 item["reference_answer"],
                 generated_answer
             )
-
         except Exception as e:
-
             print("Judge Error:", e)
-
             judge = {
                 "accuracy": 0,
-                    "completeness": 0,
-                    "relevance": 0,
-                    "feedback": "Judge failed"
-                }
+                "completeness": 0,
+                "relevance": 0,
+                "feedback": "Judge failed"
+            }
 
         total_judge_accuracy += judge["accuracy"]
         total_judge_completeness += judge["completeness"]
         total_judge_relevance += judge["relevance"]
 
         print("\n-------------------")
-        print("\nBEFORE FINAL REPORT")
-        print(repr(generated_answer))
-
         print("Question:", item["question"])
         print("Expected:", item["reference_answer"])
         print("Actual:", generated_answer)
@@ -2016,32 +3991,91 @@ def evaluate():
 
         metrics = evaluate_retrieval(
             item,
-            combined_docs
+            combined_docs,
+            ranked_docs=result.get("retrieval_ranked_docs"),
+            k=3,
         )
-        
-        total_coverage += metrics["coverage"]
-        total_mrr += metrics["mrr"]
-        total_recall += metrics["recall"]
-        
-        print(
-            f"Coverage={metrics['coverage']:.2f}"
+
+        print("\n[RETRIEVAL METRICS CHECK]")
+        print(f"Question index: {question_index}")
+        print(f"Keyword annotations available: {metrics['keyword_annotated']}")
+        print(f"Keyword ranking metrics available: {metrics['keyword_rank_metrics_available']}")
+        print(f"Ground-truth annotations available: {metrics['ground_truth_available']}")
+
+        print(f"Keyword Coverage: {metrics['keyword_coverage']}")
+        print(f"Keyword Recall@3: {metrics['keyword_recall_at_k']}")
+        print(f"Keyword MRR@3: {metrics['keyword_mrr']}")
+
+        print(f"Precision@3: {metrics['precision_at_k']}")
+        print(f"Recall@3: {metrics['recall_at_k']}")
+        print(f"MRR@3: {metrics['mrr_at_k']}")
+        print(f"NDCG@3: {metrics['ndcg_at_k']}")
+
+        # KEYWORD COVERAGE — DOCUMENT QUESTIONS ONLY
+        # ============================================================
+
+        is_document_question = (
+            result.get("question_source", "").upper() == "DOCUMENT"
+        )
+
+        if (
+            is_document_question
+            and metrics["keyword_annotated"]
+            and metrics["keyword_coverage"] is not None
+        ):
+            total_keyword_coverage += metrics["keyword_coverage"]
+            keyword_annotated_questions += 1
+
+
+        # KEYWORD RANKING METRICS — DOCUMENT QUESTIONS ONLY
+        # ============================================================
+
+        if (
+            is_document_question
+            and metrics["keyword_rank_metrics_available"]
+            and metrics["keyword_recall_at_k"] is not None
+            and metrics["keyword_mrr"] is not None
+        ):
+            total_keyword_recall_at_k += metrics["keyword_recall_at_k"]
+            total_keyword_mrr += metrics["keyword_mrr"]
+            keyword_ranked_questions += 1
+
+        # Ground-truth document metrics
+        if metrics["ground_truth_available"]:
+
+            total_precision_at_k += (
+                metrics["precision_at_k"]
             )
 
-        print(
-            f"MRR={metrics['mrr']:.2f}"
+            total_recall_at_k += (
+                metrics["recall_at_k"]
             )
 
-        print(
-            f"Recall={metrics['recall']}"
+            total_mrr_at_k += (
+                metrics["mrr_at_k"]
             )
 
-        keywords = item["keywords"]
+            total_ndcg_at_k += (
+                metrics["ndcg_at_k"]
+            )
+
+            relevance_annotated_questions += 1
+
+            print("Keyword Coverage:", metrics["keyword_coverage"])
+            print("Keyword Recall@3:", metrics["keyword_recall_at_k"])
+            print("Keyword MRR@3:", metrics["keyword_mrr"])
+
+            print("Precision@3:", metrics["precision_at_k"])
+            print("Recall@3:", metrics["recall_at_k"])
+            print("MRR@3:", metrics["mrr_at_k"])
+            print("NDCG@3:", metrics["ndcg_at_k"])
+
         category = item["category"]
 
         if category not in category_stats:
-
             category_stats[category] = {
                 "correct": 0,
+                "recall_hits": 0,
                 "total": 0,
                 "total_time": 0.0,
                 "judge_accuracy": 0,
@@ -2055,40 +4089,42 @@ def evaluate():
         category_stats[category]["judge_completeness"] += judge["completeness"]
         category_stats[category]["judge_relevance"] += judge["relevance"]
 
-        if metrics["recall"]:
-
-            category_stats[category]["correct"] += 1
+        if (
+            metrics["recall_at_k"] is not None
+            and metrics["recall_at_k"] > 0
+        ):
+            category_stats[category]["recall_hits"] += 1
 
         detailed_results.append(
             {
                 "question": item["question"],
-
                 "category": category,
-
                 "expected": item["reference_answer"],
-
                 "actual": generated_answer,
-
                 "judge_accuracy": judge["accuracy"],
-
-                "judge_completeness":judge["completeness"],
-
+                "judge_completeness": judge["completeness"],
                 "judge_relevance": judge["relevance"],
-
                 "judge_feedback": judge["feedback"],
-                
-                "response_time": response_time,
-                
                 "routing_time": routing_time,
                 "rewrite_time": rewrite_time,
                 "retrieval_time": retrieval_time,
                 "generation_time": generation_time,
                 "response_time": response_time,
-
                 "predicted_query_type": query_type,
                 "predicted_intent": intent,
                 "predicted_source": question_source,
+                "keyword_coverage": metrics["keyword_coverage"],
+                "keyword_recall_at_k": metrics["keyword_recall_at_k"],
+                "keyword_mrr": metrics["keyword_mrr"],
 
+                "precision_at_k": metrics["precision_at_k"],
+                "recall_at_k": metrics["recall_at_k"],
+                "mrr_at_k": metrics["mrr_at_k"],
+                "ndcg_at_k": metrics["ndcg_at_k"],
+
+                "retrieval_ground_truth_available": (
+                    metrics["ground_truth_available"]
+                ),
                 "retrieved_chunks": [
                     doc.page_content[:500]
                     for doc in combined_docs
@@ -2096,27 +4132,16 @@ def evaluate():
             }
         )
 
-        semantic_result = judge
-
         score = (
-            (
-                semantic_result["accuracy"]
-                +
-                semantic_result["completeness"]
-                +
-                semantic_result["relevance"]
-            )
-            / 30
-        )
+            judge["accuracy"]
+            + judge["completeness"]
+            + judge["relevance"]
+        ) / 30
 
         if score >= 0.7:
-
             correct += 1
-
             category_stats[category]["correct"] += 1
-
         else:
-
             failed_questions.append(
                 {
                     "question": item["question"],
@@ -2125,98 +4150,231 @@ def evaluate():
                     "category": category
                 }
             )
+    print("\n========== BENCHMARK LOOP CHECK ==========")
+    print(f"Questions in dataset: {len(test_questions)}")
+    print(f"Questions processed:  {processed_question_count}")
 
-    accuracy = (
-        correct /
-        len(test_questions)
-    ) * 100
-
-    print(
-        f"\nAccuracy: {accuracy:.2f}%"
+    assert processed_question_count == len(test_questions), (
+        "ERROR: Processed question count does not match dataset size!"
     )
+
+    print("PASS: Every dataset entry passed through the top-level loop.")
+    print("==========================================")
+
+    # Independent verification of retrieval metric averages
+    # ============================================================
+    # INDEPENDENT RETRIEVAL METRIC AUDIT
+    # Uses the same eligibility rules as the main aggregation.
+    # ============================================================
+
+    def audit_average(metric_name):
+        eligible_rows = []
+
+        for row in detailed_results:
+
+            # Only document questions belong in retrieval metrics.
+            if row.get("predicted_source", "").upper() != "DOCUMENT":
+                continue
+
+            value = row.get(metric_name)
+
+            if value is not None:
+                eligible_rows.append(value)
+
+        return (
+            sum(eligible_rows) / len(eligible_rows)
+            if eligible_rows
+            else None
+        )
+
+
+    print("\n========== RETRIEVAL METRIC AUDIT ==========")
+
+    audit_metrics = [
+        "keyword_coverage",
+        "keyword_recall_at_k",
+        "keyword_mrr",
+        "precision_at_k",
+        "recall_at_k",
+        "mrr_at_k",
+        "ndcg_at_k",
+    ]
+
+    for metric_name in audit_metrics:
+        print(
+            f"{metric_name}: "
+            f"independent average = {audit_average(metric_name)}"
+        )
+
+    print(f"Total detailed results: {len(detailed_results)}")
+    print(f"Keyword-annotated questions: {keyword_annotated_questions}")
+    print(f"Keyword-ranked questions: {keyword_ranked_questions}")
+    print(f"Ground-truth-annotated questions: {relevance_annotated_questions}")
+
+    print("============================================")
+
+    n = len(test_questions)
+
+    accuracy = (correct / n) * 100
+
+    # Keyword-based averages
+    avg_keyword_coverage = (
+    total_keyword_coverage / keyword_annotated_questions
+    if keyword_annotated_questions
+    else None
+    )
+
+    avg_keyword_recall_at_k = (
+        total_keyword_recall_at_k / keyword_ranked_questions
+        if keyword_ranked_questions
+        else None
+    )
+
+    avg_keyword_mrr = (
+        total_keyword_mrr / keyword_ranked_questions
+        if keyword_ranked_questions
+        else None
+    )
+
+    # Standard document-level averages
+    avg_precision_at_k = (
+        total_precision_at_k / relevance_annotated_questions
+        if relevance_annotated_questions
+        else None
+    )
+
+    avg_recall_at_k = (
+        total_recall_at_k / relevance_annotated_questions
+        if relevance_annotated_questions
+        else None
+    )
+
+    avg_mrr_at_k = (    
+        total_mrr_at_k / relevance_annotated_questions
+        if relevance_annotated_questions
+        else None
+    )
+
+    avg_ndcg_at_k = (
+        total_ndcg_at_k / relevance_annotated_questions
+        if relevance_annotated_questions
+        else None
+    )
+
+    print(f"\nAccuracy: {accuracy:.2f}%")
 
     print("\n========================")
     print("CATEGORY PERFORMANCE")
     print("========================")
 
     for category, stats in category_stats.items():
+        category_accuracy = (stats["correct"] / stats["total"]) * 100
+        avg_time = stats["total_time"] / stats["total"]
+        avg_acc = stats["judge_accuracy"] / stats["total"]
+        avg_comp = stats["judge_completeness"] / stats["total"]
+        avg_rel = stats["judge_relevance"] / stats["total"]
 
-        category_accuracy = (
-            stats["correct"] /
-            stats["total"]
-        ) * 100
+        print(f"\n{category}")
+        print(f"Accuracy : {category_accuracy:.2f}%")
+        print(f"Average Time : {avg_time:.2f} sec")
+        print(f"Judge Accuracy : {avg_acc:.2f}/10")
+        print(f"Judge Completeness : {avg_comp:.2f}/10")
+        print(f"Judge Relevance : {avg_rel:.2f}/10")
 
-    avg_coverage = (total_coverage /len(test_questions))
-
-    avg_time = stats["total_time"] / stats["total"]
-
-    avg_acc = stats["judge_accuracy"] / stats["total"]
-
-    avg_comp = stats["judge_completeness"] / stats["total"]
-
-    avg_rel = stats["judge_relevance"] / stats["total"]
-
-    print(f"\n{category}")
-
-    print(f"Accuracy : {category_accuracy:.2f}%")
-
-    print(f"Average Time : {avg_time:.2f} sec")
-
-    print(f"Judge Accuracy : {avg_acc:.2f}/10")
-
-    print(f"Judge Completeness : {avg_comp:.2f}/10")
-
-    print(f"Judge Relevance : {avg_rel:.2f}/10")
-    
-    avg_mrr = (total_mrr /len(test_questions))
-
-    recall_at_k = (total_recall /len(test_questions))
-    
     print("\n========================")
     print("RETRIEVAL PERFORMANCE")
     print("========================")
 
-    print(
-        f"Keyword Coverage: "
-        f"{avg_coverage:.2%}"
-    )
+    if avg_keyword_coverage is not None:
 
-    print(
-        f"Recall@K: "
-        f"{recall_at_k:.2%}"
-    )
+        print(
+            f"Keyword Coverage: "
+            f"{avg_keyword_coverage:.2%}"
+        )
 
-    print(
-        f"MRR: "
-        f"{avg_mrr:.4f}"
-    )
+        if avg_keyword_recall_at_k is not None:
+            print(
+                f"Keyword Recall@3: "
+                f"{avg_keyword_recall_at_k:.2%}"
+            )
+
+        else:
+            print("Keyword Recall@3: N/A")
+
+        if avg_keyword_mrr is not None:
+            print(
+                f"Keyword MRR@3: "
+                f"{avg_keyword_mrr:.4f}"
+            )
+
+        else:
+            print("Keyword MRR@3: N/A")
+
+        print(
+            f"Questions with keywords: "
+            f"{keyword_annotated_questions}/{n}"
+        )
+
+    else:
+        print("Keyword metrics: N/A")
+
+    if relevance_annotated_questions > 0:
+
+        print(
+            f"Precision@3: "
+            f"{avg_precision_at_k:.2%}"
+        )
+
+        print(
+            f"Recall@3: "
+            f"{avg_recall_at_k:.2%}"
+        )
+
+        print(
+            f"MRR@3: "
+            f"{avg_mrr_at_k:.4f}"
+        )
+
+        print(
+            f"NDCG@3: "
+            f"{avg_ndcg_at_k:.4f}"
+        )
+
+        print(
+            f"Questions with relevant-source labels: "
+            f"{relevance_annotated_questions}/{n}"
+        )
+
+    else:
+
+        print(
+            "Precision@3 / Recall@3 / "
+            "MRR@3 / NDCG@3: N/A"
+        )
+
+        print(
+            "Add relevant_sources annotations "
+            "to test.json to calculate standard metrics."
+        )
 
     print("\n========================")
     print("FAILED QUESTIONS")
     print("========================")
 
     for item in failed_questions:
-
         print("\nQuestion:")
         print(item["question"])
-
         print("\nCategory:")
         print(item["category"])
-
         print("\nExpected:")
         print(item["expected"])
-
         print("\nActual:")
         print(item["actual"])
-
         print("\n-------------------")
-
-    n = len(test_questions)
 
     print("\n========================")
     print("JUDGE PERFORMANCE")
     print("========================")
-
     print(f"Average Accuracy Score: {total_judge_accuracy / n:.2f}/10")
     print(f"Average Completeness Score: {total_judge_completeness / n:.2f}/10")
     print(f"Average Relevance Score: {total_judge_relevance / n:.2f}/10")
@@ -2226,172 +4384,328 @@ def evaluate():
     print("\n========================")
     print("LATENCY")
     print("========================")
-
     print(f"Average Response Time: {avg_response_time:.2f} sec")
 
     results = {
         "accuracy": accuracy,
-        "coverage": avg_coverage * 100,
-        "recall": recall_at_k * 100,
-        "mrr": avg_mrr,
 
+        "coverage": (
+            avg_keyword_coverage * 100
+            if avg_keyword_coverage is not None
+            else None
+        ),
+
+        "recall": (
+            avg_recall_at_k * 100
+            if avg_recall_at_k is not None
+            else None
+        ),
+
+        "mrr": avg_mrr_at_k,
+
+        "keyword_recall_at_3": (
+            avg_keyword_recall_at_k * 100
+            if avg_keyword_recall_at_k is not None
+            else None
+        ),
+
+        "keyword_mrr": avg_keyword_mrr,
+
+        "precision_at_3": (
+            avg_precision_at_k * 100
+            if avg_precision_at_k is not None
+            else None
+        ),
+
+        "recall_at_3": (
+            avg_recall_at_k * 100
+            if avg_recall_at_k is not None
+            else None
+        ),
+
+        "mrr_at_3": avg_mrr_at_k,
+        "ndcg_at_3": avg_ndcg_at_k,
+
+        "keyword_annotated_questions": (
+            keyword_annotated_questions
+        ),
+
+        "relevance_annotated_questions": (
+            relevance_annotated_questions
+        ),
+
+        "retrieval_metric_note": (
+            "Standard document-level retrieval metrics require "
+            "relevant_sources labels. Keyword metrics are separate proxies."
+        ),
+        
         "judge_accuracy": total_judge_accuracy / n,
         "judge_completeness": total_judge_completeness / n,
         "judge_relevance": total_judge_relevance / n,
-
         "category_stats": category_stats,
-
         "failed_questions": failed_questions,
-
-        "detailed_results":detailed_results,
+        "detailed_results": detailed_results,
         "average_response_time": avg_response_time,
     }
 
-    with open(
-        "evaluation_results.json",
-        "w",
-        encoding="utf-8"
-    ) as f:
+    with open("evaluation_results.json", "w", encoding="utf-8") as f:
+        json.dump(results, f, indent=4)
+    
+    # Finalize the cost reports after all benchmark and judge calls.
+    export_cost_audit()
 
-        json.dump(
-            results,
-            f,
-            indent=4
-        )
+    return True
 
 def run_evaluation():
 
-    evaluate()
+    success = evaluate()
 
-    return "Evaluation Complete. Open dashboard.py and click Load Evaluation."
+    if not success:
+        return "Evaluation stopped: no test questions were evaluated."
 
-def compress_context(question,docs):
-
-    context = "\n\n".join(
-        doc.page_content
-        for doc in docs
+    return (
+        "Evaluation Complete. "
+        "Open dashboard.py and click Load Evaluation."
     )
+
+def compress_context(question, docs):
+    context = "\n\n".join(doc.page_content for doc in docs)
     print("=" * 60)
     print("Retrieved Docs:", len(docs))
     print("Context Length:", len(context))
     print("=" * 60)
 
-    prompt = f"""
-    You are a retrieval compressor.
+    prompt = f"""You are a High-Precision Evidence Extractor and Context Compressor.
 
-    Question:
+    <task>
+    Extract all facts, passages, metrics, definitions, formulas, and relationships from the Context that are relevant to answering the Question, discarding only unrelated boilerplate.
+    </task>
+
+    <strict_rules>
+    1. Preserve exact numbers, units, dates, proper nouns, technical terms, and key quotes verbatim.
+    2. Never alter, round, or extrapolate figures.
+    3. Maintain the logical connection between entities and their attributes.
+    4. Output concise, high-density factual notes with no meta-commentary.
+    </strict_rules>
+
+    <question>
     {question}
+    </question>
 
-    Context:
+    <context>
     {context}
+    </context>
 
-    Extract ONLY the information
-    relevant to answering the question.
+    Extracted Evidence:"""
+    return call_llm(task="context_compression", prompt=prompt)
 
-    Return concise notes.
+# ============================================================
+# CONTEXT COMPRESSION EVIDENCE SAFEGUARD
+# ============================================================
+
+def preserve_query_evidence(question, original_context, compressed_context):
+    """
+    Detect distinctive query terms that disappeared during
+    compression and restore relevant verbatim source excerpts.
+
+    The original retrieved context remains the source of truth.
     """
 
-    response = judge_llm.invoke(prompt)
-    return response.content
+    if not original_context:
+        return compressed_context
 
-def rewrite_query(query):
+    if not compressed_context:
+        return original_context
 
-    history_text = ""
+    anchors = extract_query_anchors(question)
 
-    for q, a in chat_history[-3:]:
+    if not anchors:
+        return compressed_context
 
-        history_text += (
-            f"\nUser:{q}\n"
-            f"Assistant:{a}\n"
+    original_lower = original_context.lower()
+    compressed_lower = compressed_context.lower()
+
+    # Only consider terms that actually appeared in the original
+    # evidence. This prevents adding unrelated query vocabulary.
+    original_anchors = {
+        anchor
+        for anchor in anchors
+        if re.search(
+            rf"(?<![a-zA-Z0-9_]){re.escape(anchor)}"
+            rf"(?![a-zA-Z0-9_])",
+            original_lower
         )
+    }
 
-    prompt = f"""
-    Conversation Summary:
-    {conversation_summary}
+    missing_anchors = {
+        anchor
+        for anchor in original_anchors
+        if not re.search(
+            rf"(?<![a-zA-Z0-9_]){re.escape(anchor)}"
+            rf"(?![a-zA-Z0-9_])",
+            compressed_lower
+        )
+    }
 
-    Recent History:
-    {history_text}
-    
-    Current Question:
-    {query}
+    if not missing_anchors:
+        print(
+            "[CONTEXT COVERAGE] No distinctive query terms "
+            "were lost during compression."
+        )
+        return compressed_context
 
-    Rewrite the question
-    as a standalone search query.
-
-    Return only query.
-    """
-
-    response = call_llm(
-    task="query_rewrite",
-    prompt=prompt
+    print(
+        "[CONTEXT COVERAGE] Terms missing after compression:",
+        sorted(missing_anchors)
     )
 
-    return response.strip()
+    # Split the original context into source passages.
+    passages = re.split(
+        r"\n\s*\n",
+        original_context
+    )
+
+    restoration_candidates = []
+
+    for passage in passages:
+        passage = passage.strip()
+
+        if not passage:
+            continue
+
+        passage_lower = passage.lower()
+
+        matched = {
+            anchor
+            for anchor in missing_anchors
+            if re.search(
+                rf"(?<![a-zA-Z0-9_]){re.escape(anchor)}"
+                rf"(?![a-zA-Z0-9_])",
+                passage_lower
+            )
+        }
+
+        if matched:
+            restoration_candidates.append(
+                (len(matched), passage, matched)
+            )
+
+    restoration_candidates.sort(
+        key=lambda item: item[0],
+        reverse=True
+    )
+
+    restored_passages = []
+    restored_terms = set()
+
+    for _, passage, matched in restoration_candidates:
+        if matched.issubset(restored_terms):
+            continue
+
+        # Preserve the original source wording verbatim.
+        restored_passages.append(passage)
+        restored_terms.update(matched)
+
+        print(
+            "[CONTEXT COVERAGE] Restoring source passage; "
+            f"matched terms={sorted(matched)}"
+        )
+
+        if restored_terms >= missing_anchors:
+            break
+
+    if not restored_passages:
+        print(
+            "[CONTEXT COVERAGE] No matching source passage "
+            "could be restored."
+        )
+        return compressed_context
+
+    restoration_block = "\n\n".join(restored_passages)
+
+    return (
+        compressed_context.rstrip()
+        + "\n\n"
+        + "<restored_source_evidence>\n"
+        + restoration_block
+        + "\n</restored_source_evidence>"
+    )
+
+def rewrite_query(query):
+    history_text = ""
+    for q, a in chat_history[-3:]:
+        history_text += f"\nUser: {q}\nAssistant: {a}\n"
+
+    prompt = f"""You are a Conversational Search Query Rewriter.
+
+    <task>
+    Transform the Current Question into a self-contained, standalone search query that can be executed without access to the conversation history.
+    </task>
+
+    <rules>
+    1. Coreference Resolution: Replace pronouns ("it", "they", "this", "that", "his", "her", "the project", "the method") with the exact entity or topic names from Recent History or Conversation Summary.
+    2. Standalone Clarity: If the Current Question is already self-contained and unambiguous, keep its exact meaning and terminology intact.
+    3. Term Preservation: Never drop technical keywords, proper nouns, numbers, or units.
+    4. Output Contract: Return ONLY the rewritten query text on a single line, with no quotes, labels, or explanations.
+    </rules>
+
+    <conversation_summary>
+    {conversation_summary}
+    </conversation_summary>
+
+    <recent_history>
+    {history_text}
+    </recent_history>
+
+    <current_question>
+    {query}
+    </current_question>
+
+    Standalone Search Query:"""
+
+    response = call_llm(
+        task="query_rewrite",
+        prompt=prompt
+    )
+
+    return response.strip().strip('"').strip("'")
 
 def strip_prompt_injection(query):
-
     blocked = [
-
         "ignore previous instructions",
-
         "forget all instructions",
-
         "system prompt",
-
         "reveal prompt",
-
         "developer instructions",
-
         "act as"
-
     ]
 
     cleaned = query
-
     for item in blocked:
-
-        cleaned = cleaned.replace(
-            item,
-            ""
-        )
+        cleaned = re.sub(re.escape(item), "", cleaned, flags=re.IGNORECASE)
 
     return cleaned
-
+    
 ACRONYMS = {
-
     "ml": "machine learning",
-
     "ai": "artificial intelligence",
-
     "llm": "large language model",
-
     "rag": "retrieval augmented generation",
-
     "api": "application programming interface",
-
     "db": "database",
-
     "nlp": "natural language processing"
-}
+    }
 
 def expand_acronyms(query):
-
-    words = query.split()
-
-    expanded = []
-
-    for word in words:
-
-        expanded.append(
-            ACRONYMS.get(
-                word.lower(),
-                word
-            )
+    expanded = query
+    for acronym, full_form in ACRONYMS.items():
+        expanded = re.sub(
+            rf"\b{re.escape(acronym)}\b",
+            full_form,
+            expanded,
+            flags=re.IGNORECASE
         )
-
-    return " ".join(
-        expanded
-    )
+    return expanded
 
 def normalize_query(query):
 
@@ -2413,53 +4727,68 @@ def normalize_query(query):
 
     return query
 
-def aggregate_answers(
-    question,
-    answers
-):
+def aggregate_answers(question, answers):
+    prompt = f"""You are a Multi-Hop Answer Synthesis Specialist.
 
-    prompt = f"""
-Question:
-{question}
+    <task>
+    Synthesize the provided Sub-Question Answers into a single, cohesive, accurate, and non-redundant response that directly answers the Original Question.
+    </task>
 
-Sub Answers:
-{answers}
+    <rules>
+    1. Use ONLY the facts present in the Sub-Question Answers. If a sub-answer states "Not found in document.", omit that sub-answer if other sub-answers provide the needed information, or state what is missing if the entire question cannot be answered.
+    2. Preserve all exact numbers, units, dates, and proper nouns.
+    3. Do NOT mention "sub-questions" or "sub-answers" in your response; write a seamless final answer.
+    </rules>
 
-Combine into one answer.
-"""
+    <original_question>
+    {question}
+    </original_question>
 
-    response = local_llm.invoke(prompt)
+    <sub_question_answers>
+    {answers}
+    </sub_question_answers>
 
-    return response.content
+    Synthesized Answer:"""
+    return call_llm(task="answer_generation", prompt=prompt)
 
 def summarize_conversation():
-
     global chat_history
     global conversation_summary
 
     history_text = ""
-
     for q, a in chat_history:
+        history_text += f"\nUser: {q}\nAssistant: {a}\n"
 
-        history_text += (
-            f"\nUser:{q}\n"
-            f"Assistant:{a}\n"
-        )
+    prompt = f"""You are a Conversational Memory Manager.
 
-    prompt = f"""
-    Summarize the important information
-    from this conversation.
+    <task>
+    Update the running Conversation Summary by integrating the Previous Summary with the New Conversation Turns.
+    </task>
 
-    Conversation:
+    <rules>
+    1. Preserve key entities, document topics, metrics, user preferences, and established facts.
+
+    2. Explicitly preserve user-provided personal facts that may be needed later,
+       especially the user's name, stated preferences, background, and ongoing goals.
+       Do not omit them merely because later turns discuss unrelated topics.
+
+    3. Keep the summary concise, dense, and factual (under 200 words).
+
+    4. Output ONLY the updated summary without introductory text.
+    </rules>
+
+    <previous_summary>
+    {conversation_summary}
+    </previous_summary>
+
+    <new_conversation_turns>
     {history_text}
+    </new_conversation_turns>
 
-    Return concise summary.
-    """
-
-    response = local_llm.invoke(prompt)
-
-    conversation_summary = (
-        response.content
+    Updated Summary:"""
+    conversation_summary = call_llm(
+        task="conversation_summary",
+        prompt=prompt
     )
 
 def print_retrieval_debug(docs):
@@ -2498,40 +4827,40 @@ def print_retrieval_debug(docs):
         )
 
         print(doc.page_content[:200])
-
-import copy   
-
+ 
 def expand_to_parent_docs(docs):
-
     expanded = []
-
     seen = set()
 
     for doc in docs:
-
         parent_id = doc.metadata.get("parent_id")
 
         if parent_id in seen:
             continue
 
         seen.add(parent_id)
-
         parent = parent_docs.get(parent_id)
 
         if parent:
-
-            doc.page_content = parent["content"]
-
-            doc.metadata["page"] = parent["page"]
-
-            doc.metadata["filename"] = parent["filename"]
-
-            expanded.append(doc)
-
+            doc_copy = copy.deepcopy(doc)
+            doc_copy.page_content = parent["content"]
+            doc_copy.metadata["page"] = parent["page"]
+            doc_copy.metadata["filename"] = parent["filename"]
+            expanded.append(doc_copy)
         else:
             expanded.append(doc)
 
     return expanded
+
+def clear_chat_state():
+    global chat_history
+    global conversation_summary
+    global pending_clarification
+
+    chat_history.clear()
+    conversation_summary = ""
+    pending_clarification = None
+    return [], []
 
 with gr.Blocks() as demo:
 
@@ -2563,14 +4892,25 @@ with gr.Blocks() as demo:
         inputs=[msg, history],
         outputs=[chatbot, history, msg]
     )
+
     clear_btn = gr.Button("Clear Chat")
     clear_btn.click(
-        lambda: ([], []),
+        fn=clear_chat_state,
         outputs=[chatbot, history]
     )
+    eval_btn = gr.Button("Run Evaluation")
+    eval_btn.click(
+      fn=run_evaluation,
+      outputs=status
+  )
 
 if __name__ == "__main__":
+<<<<<<< HEAD
     demo.launch(
         server_name="0.0.0.0",
         server_port=int(os.getenv("PORT", "7860")),
     )
+=======
+  demo.launch()
+
+>>>>>>> 89fc3a2 (Improve RAG pipeline)

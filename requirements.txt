@@ -12,5 +12,9 @@ rank-bm25
 pypdf
 docx2txt
 plotly
+<<<<<<< HEAD
 google-genai
 groq
+=======
+langchain-google-genai
+>>>>>>> 89fc3a2 (Improve RAG pipeline)
