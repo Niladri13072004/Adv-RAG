@@ -1,15 +1,3 @@
----
-title: Advanced RAG Knowledge Assistant
-emoji: 🔎
-colorFrom: blue
-colorTo: purple
-sdk: gradio
-sdk_version: 5.38.0
-app_file: main.py
-pinned: false
-license: mit
----
-
 <div align="center">
 
 # 🔎 Advanced RAG Knowledge Assistant
