@@ -21,3 +21,7 @@ evaluation_results.json
 .idea/
 .DS_Store
 Thumbs.db
+
+test.json
+openrouter_per_llm_cost_summary.csv
+openrouter_per_llm_cost_trace.csv

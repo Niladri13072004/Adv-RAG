@@ -1,5 +1,3 @@
-<<<<<<< HEAD
-=======
 from chromadb.utils.embedding_functions import instructor_embedding_function
 import copy
 import json
@@ -7,7 +5,6 @@ import os
 import re
 import shutil
 import time
->>>>>>> 89fc3a2 (Improve RAG pipeline)
 import traceback
 import csv
 import math
@@ -103,20 +100,7 @@ ENABLE_SELF_REFLECTION = True
 ENABLE_SELF_CORRECTION = True
 ENABLE_ANSWER_VERIFICATION = True
 
-<<<<<<< HEAD
-judge_llm = ChatOllama(
-    model="lukaspetrik/gemma3-tools:4b",
-    temperature=0
-)
-
-local_llm = ChatOllama(
-    model="lukaspetrik/gemma3-tools:4b",
-    temperature=0
-)
-
 client = None
-groq_client = None
-gemini_client = None
 
 def get_openrouter_client():
     global client
@@ -129,22 +113,6 @@ def get_openrouter_client():
         )
     return client
 
-def get_groq_client():
-    global groq_client
-    if groq_client is None:
-        if not GROQ_API_KEY:
-            raise RuntimeError("GROQ_API_KEY is not configured")
-        groq_client = Groq(api_key=GROQ_API_KEY)
-    return groq_client
-
-def get_gemini_client():
-    global gemini_client
-    if gemini_client is None:
-        if not GEMINI_API_KEY:
-            raise RuntimeError("GEMINI_API_KEY is not configured")
-        gemini_client = genai.Client(api_key=GEMINI_API_KEY)
-    return gemini_client
-=======
 # Runtime result, not a feature-enable flag.
 # Your subquestion-detection logic should determine this value.
 is_subquestion = False
@@ -152,11 +120,10 @@ is_subquestion = False
 # ============================================================
 # MODEL CONFIGURATION
 # ============================================================
->>>>>>> 89fc3a2 (Improve RAG pipeline)
 
 @dataclass(frozen=True)
 class ModelConfig:
-    provider: Literal["gemini", "ollama", "openrouter", "groq"]
+    provider: Literal["gemini","openrouter"]
     model: str
     temperature: float = 0.0
 
@@ -242,7 +209,7 @@ TASK_MODELS = {
     # Step 11
     "self_correction": ModelConfig(
         "openrouter",
-        "deepseek/deepseek-v4.1-flash-1017",
+        "anthropic/claude-haiku-5.5",
     ),
 
     # Step 12
@@ -360,14 +327,11 @@ def record_decision_cost(
 COST_TRACE_FILE = "openrouter_per_llm_cost_trace.csv"
 COST_SUMMARY_FILE = "openrouter_per_llm_cost_summary.csv"
 
-<<<<<<< HEAD
-    response = get_groq_client().chat.completions.create(
-=======
+
 def _to_dict(obj):
     """Convert SDK response objects into dictionaries safely."""
     if isinstance(obj, dict):
         return obj
->>>>>>> 89fc3a2 (Improve RAG pipeline)
 
     if hasattr(obj, "model_dump"):
         return obj.model_dump()
@@ -477,43 +441,34 @@ def _call_openrouter(
     prompt: str,
     temperature: float = 0.0,
     task: str = "unknown",
-    attempt: str = "primary",) -> str:
+    attempt: str = "primary", ) -> str:
 
     request_extra_body = {
-    "usage": {"include": True}
+        "usage": {"include": True}
     }
 
-    # Pin DeepSeek V4.1 Flash to Decart
+    # Pin DeepSeek V4.1 Flash to the selected provider.
     if model == "deepseek/deepseek-v4.1-flash":
         request_extra_body["provider"] = {
             "order": ["open-inference"],
-            "allow_fallbacks": False
-    }
+            "allow_fallbacks": False,
+        }
+
     if model == "deepseek/deepseek-v4.1-flash-1017":
         request_extra_body["provider"] = {
             "order": ["deepinfra"],
-            "allow_fallbacks": False
-    }
+            "allow_fallbacks": False,
+        }
 
-<<<<<<< HEAD
-def _call_openrouter(model: str, prompt: str, temperature: float = 0.0) -> str:
     response = get_openrouter_client().chat.completions.create(
         model=model,
-        messages=[{"role": "user", "content": prompt}],
+        messages=[
+            {"role": "user", "content": prompt}
+        ],
         temperature=temperature,
-=======
-    response = client.chat.completions.create(
-    model=model,
-    messages=[
-        {"role": "user", "content": prompt}
-    ],
-    temperature=temperature,
-    extra_body=request_extra_body,
->>>>>>> 89fc3a2 (Improve RAG pipeline)
+        extra_body=request_extra_body,
     )
 
-    # Read the raw SDK response, including OpenRouter-specific
-    # usage metadata when it is available.
     payload = _to_dict(response)
     usage = _to_dict(payload.get("usage"))
 
@@ -528,11 +483,14 @@ def _call_openrouter(model: str, prompt: str, temperature: float = 0.0) -> str:
     raw_cost = usage.get("cost")
 
     try:
-        actual_cost = float(raw_cost) if raw_cost is not None else None
+        actual_cost = (
+            float(raw_cost)
+            if raw_cost is not None
+            else None
+        )
     except (TypeError, ValueError):
         actual_cost = None
 
-    # Record usage even if the response has empty content.
     entry = {
         "Timestamp UTC": datetime.now(timezone.utc).isoformat(),
         "Task": task,
@@ -558,7 +516,6 @@ def _call_openrouter(model: str, prompt: str, temperature: float = 0.0) -> str:
         f"Cost={'$' + format(actual_cost, '.8f') if actual_cost is not None else 'unavailable'}"
     )
 
-    # Save immediately so the trace survives an interrupted evaluation.
     export_cost_audit()
 
     content = response.choices[0].message.content
@@ -572,41 +529,13 @@ def call_decider(state, questions, task_name="decision"):
     """
     Send a structured decision request to Perplexity Decider
     through OpenRouter.
-
-<<<<<<< HEAD
-def _call_gemini(model, prompt, temperature=0.0):
-=======
-    Parameters
-    ----------
-    state:
-        Content the model must evaluate.
-
-    questions:
-        Dictionary of typed decision questions.
-
-    task_name:
-        Name used for diagnostic logging.
->>>>>>> 89fc3a2 (Improve RAG pipeline)
-
-    Returns
-    -------
-    dict:
-        Parsed JSON response from OpenRouter.
     """
 
-<<<<<<< HEAD
-    response = get_gemini_client().models.generate_content(
-        model=model,
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            temperature=temperature
-=======
-    api_key = os.environ.get("OPENROUTER_API_KEY")
+    api_key = OPENROUTER_API_KEY or os.getenv("OPENROUTER_API_KEY")
 
     if not api_key:
         raise RuntimeError(
             "OPENROUTER_API_KEY environment variable is missing."
->>>>>>> 89fc3a2 (Improve RAG pipeline)
         )
 
     payload = {
@@ -645,9 +574,8 @@ def _call_gemini(model, prompt, temperature=0.0):
 
     latency = time.perf_counter() - start_time
 
-    # Standard response structure.
     answers = result.get("answers")
-    
+
     record_decision_cost(
         task=task_name,
         model=DECIDER_MODEL,
@@ -655,9 +583,9 @@ def _call_gemini(model, prompt, temperature=0.0):
         latency=latency,
     )
 
-    # Allow for an additional wrapper if returned by an intermediary.
     if not isinstance(answers, dict):
         nested = result.get("data", {})
+
         if isinstance(nested, dict):
             answers = nested.get("answers")
 
@@ -667,7 +595,6 @@ def _call_gemini(model, prompt, temperature=0.0):
             f"Response keys: {list(result.keys())}"
         )
 
-    # Extract usage information when the API provides it.
     usage = result.get("usage", {})
 
     if not isinstance(usage, dict):
@@ -694,11 +621,6 @@ def _call_gemini(model, prompt, temperature=0.0):
         "cost": reported_cost,
         "raw_response": result,
     }
-
-def call_llm(task: str, prompt: str) -> str:
-
-    if task not in TASK_MODELS:
-        raise ValueError(f"Unknown LLM task: {task}")
 
     config = TASK_MODELS[task]
     fallback_chain = TASK_FALLBACKS.get(task, [])
@@ -1934,7 +1856,6 @@ splitter = MarkdownTextSplitter(
     chunk_overlap=CHUNK_OVERLAP
 )
 
-<<<<<<< HEAD
 embedding = None
 
 def get_embedding():
@@ -1944,13 +1865,12 @@ def get_embedding():
             model_name="BAAI/bge-small-en-v1.5"
         )
     return embedding
-=======
+
 embedding = GoogleGenerativeAIEmbeddings(
     model="gemini-embedding-2",
-    google_api_key=GEMINI_API_KEY or os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY"),
+    google_api_key=GEMINI_API_KEY or os.getenv("GEMINI_API_KEY"),
     output_dimensionality=768,
 )
->>>>>>> 89fc3a2 (Improve RAG pipeline)
 
 def rewrite_chunk(text):
     prompt = f"""You are a Document Indexing & Retrieval Optimization Specialist.
@@ -2083,12 +2003,9 @@ def process_document(files):
 
         vectordb = Chroma.from_documents(
             documents=chunks,
-<<<<<<< HEAD
             embedding=get_embedding(),
-=======
-            embedding=embedding,
             persist_directory="chroma_db",
->>>>>>> 89fc3a2 (Improve RAG pipeline)
+
         )
 
         knowledge_bases["default"] = vectordb
@@ -4905,12 +4822,4 @@ with gr.Blocks() as demo:
   )
 
 if __name__ == "__main__":
-<<<<<<< HEAD
-    demo.launch(
-        server_name="0.0.0.0",
-        server_port=int(os.getenv("PORT", "7860")),
-    )
-=======
-  demo.launch()
-
->>>>>>> 89fc3a2 (Improve RAG pipeline)
+    demo.launch()
