@@ -1,6 +1,6 @@
 # Environments
 .env
-.venv/
+.venv311/
 venv/
 env/
 
@@ -25,3 +25,4 @@ Thumbs.db
 test.json
 openrouter_per_llm_cost_summary.csv
 openrouter_per_llm_cost_trace.csv
+rag_traces.jsonl

@@ -1,9 +1,9 @@
-from chromadb.utils.embedding_functions import instructor_embedding_function
 import copy
 import json
 import os
 import re
-import shutil
+import hashlib
+import uuid
 import time
 import traceback
 import csv
@@ -12,9 +12,11 @@ from datetime import datetime, timezone
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Literal
+
 from dotenv import load_dotenv
 import gradio as gr
 from langchain_chroma import Chroma
+from langchain_core.embeddings import Embeddings
 from langchain_community.document_loaders import Docx2txtLoader, PyPDFLoader
 from langchain_google_genai import GoogleGenerativeAIEmbeddings
 from langchain_text_splitters import MarkdownTextSplitter
@@ -31,7 +33,7 @@ import time
 
 DECIDER_ENABLED = True
 
-DECIDER_MODEL = "perplexity/pplx-decider-flash-v1.2"
+DECIDER_MODEL = "typesafe/jev-1.16"
 
 DECIDER_API_URL = (
     "https://openrouter.ai/api/alpha/decisions"
@@ -109,7 +111,8 @@ def get_openrouter_client():
             raise RuntimeError("OPENROUTER_API_KEY is not configured")
         client = OpenAI(
             api_key=OPENROUTER_API_KEY,
-            base_url="https://openrouter.ai/api/v1"
+            base_url="https://openrouter.ai/api/v1",
+            timeout=30.0, max_retries=0,
         )
     return client
 
@@ -149,43 +152,43 @@ TASK_MODELS = {
     # Step 1
     "routing": ModelConfig(
         "openrouter",
-        "qwen/qwen3.7-flash",
+        "mistralai/mistral-5-nano",
     ),
 
     # Step 2
     "query_rewrite": ModelConfig(
         "openrouter",
-        "qwen/qwen3.7-flash",
+        "z-ai/glm-5.3-flash",
     ),
 
     # Step 3
     "conversation_summary": ModelConfig(
         "openrouter",
-        "qwen/qwen3.7-flash",
+        "mistralai/mistral-5-flash",
     ),
 
     # Step 4
     "multi_query": ModelConfig(
         "openrouter",
-        "deepseek/deepseek-v4.1-flash",
+        "deepseek/deepseek-v4.1-flash-1214",
     ),
 
     # Step 5
     "subquestion_detection": ModelConfig(
         "openrouter",
-        "qwen/qwen3.7-flash",
+        "mistralai/mistral-5-nano",
     ),
 
     # Step 6
     "answer_generation": ModelConfig(
         "openrouter",
-        "openai/gpt-6-luna",
+        "deepseek/deepseek-v4.1-flash-1214",
     ),
 
     # Step 7
     "context_compression": ModelConfig(
         "openrouter",
-        "qwen/qwen3.7-flash",
+        "mistralai/mistral-5-flash",
     ),
 
     # Step 8
@@ -203,7 +206,7 @@ TASK_MODELS = {
     # Step 10
     "verification": ModelConfig(
         "openrouter",
-        "xiaomi/mimo-v2.6-flash",
+        "minimax/minimax-m3.1-flash",
     ),
 
     # Step 11
@@ -215,7 +218,7 @@ TASK_MODELS = {
     # Step 12
     "llm_judge": ModelConfig(
         "openrouter",
-        "deepseek/deepseek-v4.1-flash",
+        "deepseek/deepseek-v4.1-flash-1214",
     ),
 }
 # ============================================================
@@ -234,16 +237,72 @@ TASK_FALLBACKS = {
 }
 
 load_dotenv()
+from rag_observability import (
+    TRACE_ENABLED, TRACE_FILE, STAGES, trace_session, trace_span, traced,
+    trace_update, trace_event, trace_usage, trace_id, question_hash,
+    context_units, trace_chunk_ids, merge_context_units, evaluate_context, context_summary, matched_context_summary,
+    latency_summary, read_traces,
+)
+ENABLE_CONTEXT_EVALUATION = os.getenv("ENABLE_CONTEXT_EVALUATION", "true").lower() == "true"
 client = OpenAI(
     api_key=OPENROUTER_API_KEY or os.getenv("OPENROUTER_API_KEY"),
     base_url="https://openrouter.ai/api/v1",
+    timeout=30.0, max_retries=0,
 )
+
+
+
+# ============================================================
+# RETRIEVAL CONFIGURATION (separate from chat TASK_MODELS)
+# ============================================================
+
+# Change these defaults or set the corresponding environment variables.
+# Re-upload the documents after changing the embedding configuration.
+ACTIVE_EMBEDDING = os.getenv("ACTIVE_EMBEDDING", "qwen").strip().lower()
+ACTIVE_RERANKER = os.getenv("ACTIVE_RERANKER", "mongodb").strip().lower()
+
+EMBEDDING_MODELS = {
+    "gemini": ModelConfig("gemini", "gemini-embedding-2"),
+    "qwen": ModelConfig("openrouter", "qwen/qwen3-embedding-8b"),
+}
+EMBEDDING_DIMENSIONS = {"gemini": 768, "qwen": 4096}
+RERANKING_MODELS = {
+    "mongodb": ModelConfig("openrouter", "mongodb/rerank-3-lite"),
+    "amazon": ModelConfig("openrouter", "amazon/rerank-v1"),
+}
+LOCAL_RERANKER = "cross-encoder/ms-marco-MiniLM-L-6-v2"
+ENABLE_LOCAL_RERANK_FALLBACK = (
+    os.getenv("ENABLE_LOCAL_RERANK_FALLBACK", "true").lower() == "true"
+)
+RETRIEVAL_API_TIMEOUT = float(os.getenv("RETRIEVAL_API_TIMEOUT", "30"))
+EMBEDDING_BATCH_SIZE = int(os.getenv("EMBEDDING_BATCH_SIZE", "32"))
+CHROMA_INDEX_ROOT = os.getenv("CHROMA_INDEX_ROOT", "chroma_db")
+QWEN_QUERY_INSTRUCTION = (
+    "Given a question, retrieve relevant document passages that answer it."
+)
+# Optional estimate ONLY. Set to 0 for a confirmed free-tier account or
+# override with your applicable Gemini text-input rate in USD per million.
+GEMINI_EMBEDDING_USD_PER_M = float(
+    os.getenv("GEMINI_EMBEDDING_USD_PER_M", "0.20")
+)
+
+if ACTIVE_EMBEDDING not in EMBEDDING_MODELS:
+    raise ValueError("ACTIVE_EMBEDDING must be gemini or qwen.")
+if ACTIVE_RERANKER not in {*RERANKING_MODELS, "local"}:
+    raise ValueError("ACTIVE_RERANKER must be mongodb, amazon or local.")
+if EMBEDDING_BATCH_SIZE < 1 or RETRIEVAL_API_TIMEOUT <= 0:
+    raise ValueError("Retrieval batch size and timeout must be positive.")
+if not math.isfinite(GEMINI_EMBEDDING_USD_PER_M) or GEMINI_EMBEDDING_USD_PER_M < 0:
+    raise ValueError("Gemini embedding rate must be finite and non-negative.")
+
 
 # ============================================================
 # OPENROUTER REAL-TIME COST TRACKING
 # ============================================================
 
 cost_audit_log = []
+last_index_cost_entries = []
+active_index_identity = None
 
 def record_decision_cost(
     task,
@@ -308,8 +367,10 @@ def record_decision_cost(
         "Cost (USD)": actual_cost,
         "Cost Available": actual_cost is not None,
         "Request ID": result.get("id"),
+        "Latency (sec)": latency,
     }
 
+    trace_usage(entry)
     cost_audit_log.append(entry)
 
     print(
@@ -341,6 +402,51 @@ def _to_dict(obj):
 
     return {}
 
+def record_retrieval_cost(task, model, result, *, provider, attempt="primary",
+                          latency=None, estimated_tokens=None, estimated_cost=None):
+    """Record retrieval usage, never treat estimates as actual billed cost."""
+    usage = _to_dict(result.get("usage"))
+    prompt_tokens = usage.get("prompt_tokens", usage.get("input_tokens"))
+    total_tokens = usage.get("total_tokens", prompt_tokens)
+    raw_cost = usage.get("cost")
+    if raw_cost is None:
+        raw_cost = result.get("cost")
+    try:
+        actual_cost = float(raw_cost) if raw_cost is not None else None
+        if actual_cost is not None and (not math.isfinite(actual_cost) or actual_cost < 0):
+            actual_cost = None
+    except (TypeError, ValueError):
+        actual_cost = None
+    if actual_cost is not None:
+        estimated_cost = None
+    entry = {
+        "Timestamp UTC": datetime.now(timezone.utc).isoformat(),
+        "Task": task,
+        "Attempt": attempt,
+        "Configured Model": model,
+        "Actual Model": result.get("model") or model,
+        "Provider": result.get("provider") or provider,
+        "Prompt Tokens": prompt_tokens,
+        "Completion Tokens": None,
+        "Total Tokens": total_tokens,
+        "Cost (USD)": actual_cost,
+        "Cost Available": actual_cost is not None,
+        "Request ID": result.get("id"),
+        "Search Units": usage.get("search_units"),
+        "Estimated Input Tokens": estimated_tokens,
+        "Estimated Cost (USD)": estimated_cost,
+        "Latency (sec)": latency,
+    }
+    trace_usage(entry)
+    cost_audit_log.append(entry)
+    print(f"[RETRIEVAL COST] {task} | {entry['Actual Model']} | "
+          f"actual={actual_cost} | estimated={estimated_cost} | latency={latency}")
+    try:
+        export_cost_audit()
+    except OSError as exc:
+        # Logging failure must not cause a successful paid request to be repeated.
+        print(f"Cost audit export failed: {exc}")
+
 def export_cost_audit():
     """Export per-call usage and aggregate costs by actual model."""
 
@@ -357,6 +463,12 @@ def export_cost_audit():
         "Cost (USD)",
         "Cost Available",
         "Request ID",
+        "Search Units",
+        "Estimated Input Tokens",
+        "Estimated Cost (USD)",
+        "Latency (sec)",
+        "Trace ID",
+        "Span ID",
     ]
 
     # Detailed trace: one row per successful API response.
@@ -383,6 +495,9 @@ def export_cost_audit():
                 "Known Cost (USD)": 0.0,
                 "Calls With Known Cost": 0,
                 "Calls With Missing Cost": 0,
+                "Estimated Cost (USD)": 0.0,
+                "Calls With Estimated Cost": 0,
+                "Search Units": 0,
             }
 
         row = summary[model]
@@ -402,6 +517,11 @@ def export_cost_audit():
             row["Calls With Known Cost"] += 1
         else:
             row["Calls With Missing Cost"] += 1
+        estimate = entry.get("Estimated Cost (USD)")
+        if estimate is not None:
+            row["Estimated Cost (USD)"] += estimate
+            row["Calls With Estimated Cost"] += 1
+        row["Search Units"] += entry.get("Search Units") or 0
 
     summary_fields = [
         "Model",
@@ -412,6 +532,9 @@ def export_cost_audit():
         "Known Cost (USD)",
         "Calls With Known Cost",
         "Calls With Missing Cost",
+        "Estimated Cost (USD)",
+        "Calls With Estimated Cost",
+        "Search Units",
     ]
 
     with open(
@@ -428,14 +551,16 @@ def export_cost_audit():
     ]
 
     print("\n========== COST AUDIT ==========")
-    print(f"Successful API calls: {len(cost_audit_log)}")
-    print(f"Calls with reported cost: {len(known_costs)}")
+    print(f"Recorded calls (including local reranking): {len(cost_audit_log)}")
+    print(f"Calls with known API cost: {len(known_costs)}")
     print(f"Calls missing cost data: {len(cost_audit_log) - len(known_costs)}")
     print(f"Known cumulative cost: ${sum(known_costs):.8f}")
+    print(f"Estimated additional cost: ${sum(entry.get('Estimated Cost (USD)') or 0 for entry in cost_audit_log):.8f}")
     print(f"Detailed trace: {COST_TRACE_FILE}")
     print(f"Model summary: {COST_SUMMARY_FILE}")
     print("================================")
 
+@traced("chat_api")
 def _call_openrouter(
     model: str,
     prompt: str,
@@ -446,19 +571,25 @@ def _call_openrouter(
     request_extra_body = {
         "usage": {"include": True}
     }
-
+    
     # Pin DeepSeek V4.1 Flash to the selected provider.
-    if model == "deepseek/deepseek-v4.1-flash":
-        request_extra_body["provider"] = {
-            "order": ["open-inference"],
-            "allow_fallbacks": False,
-        }
+    # if model == "deepseek/deepseek-v4.1-flash":
+    #     request_extra_body["provider"] = {
+    #         "order": ["open-inference"],
+    #         "allow_fallbacks": False,
+    #     }
 
-    if model == "deepseek/deepseek-v4.1-flash-1017":
-        request_extra_body["provider"] = {
-            "order": ["deepinfra"],
-            "allow_fallbacks": False,
-        }
+    # if model == "deepseek/deepseek-v4.1-flash-1017":
+    #     request_extra_body["provider"] = {
+    #         "order": ["deepinfra"],
+    #         "allow_fallbacks": False,
+    #     }
+
+    api_started = time.perf_counter()
+    request_options = {}
+
+    if task in ("self_evaluation", "verification"):
+        request_options["max_tokens"] = 1024
 
     response = get_openrouter_client().chat.completions.create(
         model=model,
@@ -467,8 +598,15 @@ def _call_openrouter(
         ],
         temperature=temperature,
         extra_body=request_extra_body,
+        **request_options,
     )
-
+    print(
+        f"[RESPONSE DEBUG] task={task}, "
+        f"model={model}, "
+        f"provider={getattr(response, 'provider', None)}, "
+        f"finish_reason={response.choices[0].finish_reason}, "
+        f"usage={response.usage}"
+    )
     payload = _to_dict(response)
     usage = _to_dict(payload.get("usage"))
 
@@ -504,8 +642,10 @@ def _call_openrouter(
         "Cost (USD)": actual_cost,
         "Cost Available": actual_cost is not None,
         "Request ID": payload.get("id"),
+        "Latency (sec)": time.perf_counter() - api_started,
     }
 
+    trace_usage(entry)
     cost_audit_log.append(entry)
 
     print(
@@ -525,6 +665,7 @@ def _call_openrouter(
 
     return content.strip()
 
+@traced("decision_api")
 def call_decider(state, questions, task_name="decision"):
     """
     Send a structured decision request to Perplexity Decider
@@ -538,6 +679,7 @@ def call_decider(state, questions, task_name="decision"):
             "OPENROUTER_API_KEY environment variable is missing."
         )
 
+    trace_update(model=DECIDER_MODEL, task=task_name)
     payload = {
         "model": DECIDER_MODEL,
         "state": state,
@@ -622,6 +764,8 @@ def call_decider(state, questions, task_name="decision"):
         "raw_response": result,
     }
 
+def call_llm(task, prompt):
+    """Execute the configured chat model, then its existing fallback chain."""
     config = TASK_MODELS[task]
     fallback_chain = TASK_FALLBACKS.get(task, [])
 
@@ -692,6 +836,7 @@ def call_decider(state, questions, task_name="decision"):
         f"Last error: {last_error}"
     ) from last_error
             
+@traced("answer_generation")
 def generate_answer(prompt):
     """
     Generate answer from the selected LLM.
@@ -721,6 +866,7 @@ def generate_answer(prompt):
 
     return response
 
+@traced("general_generation")
 def answer_general_question(question):
     """Answer a general question using recent conversation memory."""
     global chat_history
@@ -799,6 +945,7 @@ def answer_general_question(question):
 
     return generate_answer(prompt)
 
+@traced("self_evaluation")
 def self_evaluate(question, context, answer):
     print("=" * 60)
     print("SELF EVAL CONTEXT LENGTH:", len(context))
@@ -870,6 +1017,7 @@ def self_evaluate(question, context, answer):
             "evaluation_failed": True,
         }
 
+@traced("self_reflection")
 def self_reflect(question, context, answer, evaluation_feedback=""):
     prompt = f"""You are a Critical Self-Reflection Agent for a RAG system.
 
@@ -970,6 +1118,7 @@ def question_needs_rewrite_fallback(question, classification):
     # Retain the existing conservative policy for other query types.
     return True
 
+@traced("routing")
 @lru_cache(maxsize=256)
 def classify_question(question, include_decomposition=True):
     """
@@ -1279,6 +1428,7 @@ def classify_question(question, include_decomposition=True):
         # QWEN FALLBACK
         # -----------------------------------------------------
         print(f"\nDECIDER CLASSIFICATION ERROR: {e}")
+        trace_event("routing_fallback", status="fallback", error_type=type(e).__name__)
         print("Falling back to the Qwen-based classifier.")
 
         try:
@@ -1410,6 +1560,7 @@ def should_decompose_question_jev(question):
         # potentially unnecessary decomposition.
         return False
 
+@traced("routing_fallback")
 @lru_cache(maxsize=512)
 def classify_question_qwen_fallback(question):
     """
@@ -1655,6 +1806,7 @@ def classify_question_qwen_fallback(question):
 
     return result
 
+@traced("self_correction")
 def self_correct_answer(question, context, answer, feedback):
     prompt = f"""You are a Precision Answer Revision Specialist for a RAG system.
 
@@ -1693,6 +1845,7 @@ def self_correct_answer(question, context, answer, feedback):
         prompt=prompt
     )
 
+@traced("verification")
 def verify_answer(question, context, answer):
     prompt = f"""You are a Strict Factual Verification & Entailment Auditor.
 
@@ -1856,21 +2009,187 @@ splitter = MarkdownTextSplitter(
     chunk_overlap=CHUNK_OVERLAP
 )
 
-embedding = None
+def _validate_vectors(vectors, expected_count, dimensions):
+    if len(vectors) != expected_count:
+        raise ValueError("Embedding response count does not match input count.")
+    for vector in vectors:
+        if len(vector) != dimensions or not all(math.isfinite(x) for x in vector):
+            raise ValueError(f"Invalid embedding vector; expected {dimensions} finite values.")
+    return vectors
+
+
+@traced("retrieval_api")
+def _openrouter_retrieval_post(endpoint, payload):
+    trace_update(endpoint=endpoint, model=payload.get("model"))
+    api_key = OPENROUTER_API_KEY or os.getenv("OPENROUTER_API_KEY")
+    if not api_key:
+        raise RuntimeError("OPENROUTER_API_KEY is not configured.")
+    response = requests.post(
+        f"https://openrouter.ai/api/v1/{endpoint}",
+        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+        json=payload,
+        timeout=RETRIEVAL_API_TIMEOUT,
+    )
+    response.raise_for_status()
+    result = response.json()
+    if not isinstance(result, dict):
+        raise ValueError("Invalid OpenRouter retrieval response.")
+    return result
+
+
+class OpenRouterEmbeddings(Embeddings):
+    """LangChain adapter for the configured Qwen text embedding model."""
+
+    def __init__(self, model, dimensions):
+        self.model = model
+        self.dimensions = dimensions
+
+    def _embed(self, texts, task):
+        if not texts:
+            return []
+        vectors = []
+        for start in range(0, len(texts), EMBEDDING_BATCH_SIZE):
+            batch = texts[start:start + EMBEDDING_BATCH_SIZE]
+            started = time.perf_counter()
+            result = _openrouter_retrieval_post("embeddings", {
+                "model": self.model,
+                "input": batch,
+                "encoding_format": "float",
+            })
+            usage = _to_dict(result.get("usage"))
+            tokens = usage.get("total_tokens", usage.get("prompt_tokens"))
+            # Catalogue price estimate only when actual cost is unavailable.
+            estimate = tokens * 0.01 / 1_000_000 if isinstance(tokens, (int, float)) else None
+            record_retrieval_cost(task, self.model, result, provider="openrouter",
+                                  latency=time.perf_counter() - started,
+                                  estimated_cost=estimate)
+            data = sorted(result["data"], key=lambda item: item["index"])
+            if [item["index"] for item in data] != list(range(len(batch))):
+                raise ValueError("Embedding response has missing or duplicate indices.")
+            vectors.extend(_validate_vectors(
+                [item["embedding"] for item in data], len(batch), self.dimensions
+            ))
+        return vectors
+
+    def embed_documents(self, texts):
+        return self._embed(texts, "embedding_documents")
+
+    def embed_query(self, text):
+        # Qwen recommends instructions on queries, not indexed passages.
+        formatted = f"Instruct: {QWEN_QUERY_INSTRUCTION}\nQuery: {text}"
+        return self._embed([formatted], "embedding_query")[0]
+
+
+class AuditedGeminiEmbeddings(Embeddings):
+    """Preserve the original Google/LangChain embedding behavior and log estimates."""
+
+    def __init__(self, model, dimensions):
+        self.model = model
+        self.dimensions = dimensions
+        self.backend = GoogleGenerativeAIEmbeddings(
+            model=model,
+            google_api_key=GEMINI_API_KEY or os.getenv("GEMINI_API_KEY"),
+            output_dimensionality=dimensions,
+        )
+
+    def _record(self, texts, task, started):
+        # LangChain returns vectors only, not Google billing metadata.
+        # Approximate text tokens (4 characters/token); not a bill or exact usage.
+        tokens = sum(max(1, math.ceil(len(text) / 4)) for text in texts)
+        record_retrieval_cost(task, self.model, {}, provider="gemini",
+                              latency=time.perf_counter() - started,
+                              estimated_tokens=tokens,
+                              estimated_cost=tokens * GEMINI_EMBEDDING_USD_PER_M / 1_000_000)
+
+    def embed_documents(self, texts):
+        vectors = []
+        for start in range(0, len(texts), EMBEDDING_BATCH_SIZE):
+            batch = texts[start:start + EMBEDDING_BATCH_SIZE]
+            started = time.perf_counter()
+            result = self.backend.embed_documents(batch)
+            self._record(batch, "embedding_documents", started)
+            vectors.extend(_validate_vectors(result, len(batch), self.dimensions))
+        return vectors
+
+    def embed_query(self, text):
+        started = time.perf_counter()
+        vector = self.backend.embed_query(text)
+        self._record([text], "embedding_query", started)
+        return _validate_vectors([vector], 1, self.dimensions)[0]
+
+
+@lru_cache(maxsize=2)
+def _embedding_for(name):
+    config = EMBEDDING_MODELS[name]
+    dimensions = EMBEDDING_DIMENSIONS[name]
+    adapter = AuditedGeminiEmbeddings if config.provider == "gemini" else OpenRouterEmbeddings
+    return adapter(config.model, dimensions)
+
 
 def get_embedding():
-    global embedding
-    if embedding is None:
-        embedding = HuggingFaceEmbeddings(
-            model_name="BAAI/bge-small-en-v1.5"
-        )
-    return embedding
+    return _embedding_for(ACTIVE_EMBEDDING)
 
-embedding = GoogleGenerativeAIEmbeddings(
-    model="gemini-embedding-2",
-    google_api_key=GEMINI_API_KEY or os.getenv("GEMINI_API_KEY"),
-    output_dimensionality=768,
-)
+
+def _index_identity(chunks):
+    """Fingerprint both vector-space configuration and exact indexed corpus."""
+    config = EMBEDDING_MODELS[ACTIVE_EMBEDDING]
+    spec = {
+        "schema": 1,
+        "provider": config.provider,
+        "model": config.model,
+        "dimensions": EMBEDDING_DIMENSIONS[ACTIVE_EMBEDDING],
+        "query_instruction": QWEN_QUERY_INSTRUCTION if ACTIVE_EMBEDDING == "qwen" else "",
+        "chunk_size": CHUNK_SIZE,
+        "chunk_overlap": CHUNK_OVERLAP,
+        "rewriting": ENABLE_REWRITING,
+    }
+    model_hash = hashlib.sha256(json.dumps(spec, sort_keys=True).encode()).hexdigest()
+    corpus = hashlib.sha256()
+    for chunk in chunks:
+        item = {"text": chunk.page_content, "metadata": chunk.metadata}
+        corpus.update(json.dumps(item, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8"))
+        corpus.update(b"\n")
+    return {**spec, "model_hash": model_hash, "corpus_hash": corpus.hexdigest(),
+            "chunk_count": len(chunks)}
+
+
+def get_or_build_vector_index(chunks):
+    global active_index_identity
+    identity = _index_identity(chunks)
+    path = os.path.join(CHROMA_INDEX_ROOT, identity["model_hash"], identity["corpus_hash"])
+    os.makedirs(path, exist_ok=True)
+    manifest_path = os.path.join(path, "index_manifest.json")
+    embedder = get_embedding()
+    try:
+        with open(manifest_path, encoding="utf-8") as file:
+            manifest = json.load(file)
+        if manifest["identity"] == identity:
+            db = Chroma(collection_name=manifest["collection_name"],
+                        persist_directory=path, embedding_function=embedder)
+            if set(db.get(include=[])["ids"]) == {f"chunk_{i}" for i in range(len(chunks))}:
+                active_index_identity = identity
+                print(f"[INDEX] Reusing {identity['model']} index: {path}")
+                return db
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        print(f"[INDEX] No reusable manifest: {exc}")
+
+    # Unique collection prevents a partially built collection from being reused.
+    # Legacy chroma_db data and indexes for other models/corpora are untouched.
+    collection = f"rag_{uuid.uuid4().hex}"
+    db = Chroma.from_documents(
+        documents=chunks, embedding=embedder, persist_directory=path,
+        collection_name=collection, ids=[f"chunk_{i}" for i in range(len(chunks))],
+    )
+    if len(db.get(include=[])["ids"]) != len(chunks):
+        raise RuntimeError("Chroma index build did not store all chunks.")
+    temp_path = manifest_path + "." + uuid.uuid4().hex + ".tmp"
+    with open(temp_path, "w", encoding="utf-8") as file:
+        json.dump({"identity": identity, "collection_name": collection}, file, indent=2)
+    os.replace(temp_path, manifest_path)
+    active_index_identity = identity
+    print(f"[INDEX] Built {identity['model']} index: {path}")
+    return db
+
 
 def rewrite_chunk(text):
     prompt = f"""You are a Document Indexing & Retrieval Optimization Specialist.
@@ -1902,11 +2221,15 @@ def process_document(files):
     global parent_docs
     global pending_clarification
     global conversation_summary
+    global active_index_identity, last_index_cost_entries
 
     print("process_document called")
 
     try:
         vectordb = None
+        active_index_identity = None
+        last_index_cost_entries = []
+        knowledge_bases.pop("default", None)
         retriever = None
         bm25 = None
         all_chunks = None
@@ -1998,15 +2321,12 @@ def process_document(files):
 
         print("Total Chunks Created:", len(chunks))
 
-        if os.path.exists("chroma_db"):
-            shutil.rmtree("chroma_db")
-
-        vectordb = Chroma.from_documents(
-            documents=chunks,
-            embedding=get_embedding(),
-            persist_directory="chroma_db",
-
-        )
+        audit_start = len(cost_audit_log)
+        vectordb = get_or_build_vector_index(chunks)
+        last_index_cost_entries = [
+            entry for entry in cost_audit_log[audit_start:]
+            if entry["Task"] == "embedding_documents"
+        ]
 
         knowledge_bases["default"] = vectordb
 
@@ -2070,6 +2390,7 @@ def chat(message, history):
         history.append({"role": "assistant", "content": f"Error: {str(e)}"})
         return history, history, ""
 
+@traced("clarification")
 def detect_ambiguity(question):
     history_text = "\n".join(
         f"User: {q}\nAssistant: {a}" for q, a in chat_history[-3:]
@@ -2114,6 +2435,7 @@ def detect_ambiguity(question):
             "clarification": ""
         }
 
+@traced("bm25")
 def bm25_search(query, top_k=3):
     global bm25
     global all_chunks
@@ -2136,6 +2458,7 @@ def bm25_search(query, top_k=3):
         for chunk, score in ranked[:top_k]
     ]
 
+@traced("rank_fusion")
 def reciprocal_rank_fusion(vector_docs,bm25_docs,k=60):
     """
     Reciprocal Rank Fusion
@@ -2182,7 +2505,8 @@ def reciprocal_rank_fusion(vector_docs,bm25_docs,k=60):
 
 reranker = None
 
-def rerank_documents(query, docs, top_k=3):
+@traced("local_rerank")
+def local_rerank_documents(query, docs, top_k=3):
     global reranker
 
     if not docs:
@@ -2190,7 +2514,7 @@ def rerank_documents(query, docs, top_k=3):
 
     if reranker is None:
         reranker = CrossEncoder(
-            "cross-encoder/ms-marco-MiniLM-L-6-v2"
+            LOCAL_RERANKER
         )
     
     pairs = [
@@ -2211,6 +2535,61 @@ def rerank_documents(query, docs, top_k=3):
         for doc, score in ranked[:top_k]
     ]
 
+@traced("rerank")
+def rerank_documents(query, docs, top_k=3):
+    """Keep document objects (and metadata) intact while changing their order."""
+    if not docs or top_k <= 0:
+        return []
+    top_k = min(top_k, len(docs))
+    if ACTIVE_RERANKER == "local":
+        started = time.perf_counter()
+        ranked_docs = local_rerank_documents(query, docs, top_k)
+        record_retrieval_cost("reranking", LOCAL_RERANKER, {"cost": 0.0},
+                              provider="local", latency=time.perf_counter() - started)
+        return ranked_docs
+
+    model = RERANKING_MODELS[ACTIVE_RERANKER].model
+    try:
+        started = time.perf_counter()
+        result = _openrouter_retrieval_post("rerank", {
+            "model": model,
+            "query": query,
+            "documents": [doc.page_content for doc in docs],
+            "top_n": top_k,
+        })
+        usage = _to_dict(result.get("usage"))
+        tokens = usage.get("total_tokens")
+        units = usage.get("search_units")
+        estimate = None
+        if ACTIVE_RERANKER == "mongodb" and isinstance(tokens, (int, float)):
+            estimate = tokens * 0.02 / 1_000_000
+        elif ACTIVE_RERANKER == "amazon" and isinstance(units, (int, float)):
+            estimate = units * 0.001
+        record_retrieval_cost("reranking", model, result, provider="openrouter",
+                              latency=time.perf_counter() - started, estimated_cost=estimate)
+        ranked = sorted(result["results"], key=lambda item: item["relevance_score"], reverse=True)
+        indices = [item["index"] for item in ranked]
+        if (len(indices) < top_k or len(set(indices)) != len(indices)
+                or any(type(i) is not int or not 0 <= i < len(docs) for i in indices)
+                or any(not math.isfinite(item["relevance_score"]) for item in ranked)):
+            raise ValueError("Invalid or incomplete reranking response.")
+        return [docs[i] for i in indices[:top_k]]
+    except Exception as exc:
+        print(f"[RERANK] {model} failed: {exc}")
+        if not ENABLE_LOCAL_RERANK_FALLBACK:
+            raise
+        trace_event("rerank_fallback", status="fallback", model=LOCAL_RERANKER, error_type=type(exc).__name__)
+        print(f"[RERANK] Falling back to {LOCAL_RERANKER}")
+        started = time.perf_counter()
+        ranked_docs = local_rerank_documents(query, docs, top_k)
+        record_retrieval_cost("reranking", model,
+                              {"model": LOCAL_RERANKER, "cost": 0.0},
+                              provider="local", attempt="fallback",
+                              latency=time.perf_counter() - started)
+        return ranked_docs
+
+
+@traced("answer_quality")
 def run_answer_quality_pipeline(question, context, answer, *, evidence=None, is_subquestion=False):
     """Run the configured quality checks for a top-level answer.
 
@@ -2242,6 +2621,7 @@ def run_answer_quality_pipeline(question, context, answer, *, evidence=None, is_
         review = self_evaluate(question, evaluation_evidence, answer)
         print(f"Self Evaluation Time: {time.time() - stage:.2f} sec")
     else:
+        trace_event("self_evaluation", reason="subquestion_or_disabled")
         print("Self-evaluation skipped:", "subquestion" if is_subquestion else "feature disabled")
 
     # ============================================================
@@ -2281,12 +2661,14 @@ def run_answer_quality_pipeline(question, context, answer, *, evidence=None, is_
         )
 
     elif ENABLE_SELF_REFLECTION and not is_subquestion:
+        trace_event("self_reflection", reason="answer_passed")
         print(
             "Self-reflection skipped: "
             "initial evaluation indicates a sufficiently strong answer."
         )
 
     else:
+        trace_event("self_reflection", reason="subquestion_or_disabled")
         print(
             "Self-reflection skipped:",
             "subquestion" if is_subquestion
@@ -2356,12 +2738,14 @@ def run_answer_quality_pipeline(question, context, answer, *, evidence=None, is_
         )
 
     elif ENABLE_SELF_CORRECTION and not is_subquestion:
+        trace_event("self_correction", reason="answer_passed")
         print(
             "Self-correction skipped: "
             "answer passed the correction trigger."
         )
 
     else:
+        trace_event("self_correction", reason="subquestion_or_disabled")
         print(
             "Self-correction skipped:",
             "subquestion" if is_subquestion
@@ -2403,6 +2787,7 @@ def run_answer_quality_pipeline(question, context, answer, *, evidence=None, is_
             print(f"Re-verification Time: {time.time() - stage:.2f} sec")
             print("Verification after correction:", verification.get("supported"))
     else:
+        trace_event("verification", reason="subquestion_or_disabled")
         print("Answer verification skipped:", "subquestion" if is_subquestion else "feature disabled")
 
     return answer, review, reflection, verification
@@ -2461,6 +2846,7 @@ def should_attempt_decomposition(question, query_type, intent):
 
     return False
 
+@traced("answer_question", root=True)
 def answer_question(question, is_subquestion=False):
     global retriever
     global chat_history
@@ -2472,6 +2858,9 @@ def answer_question(question, is_subquestion=False):
     rewrite_time = 0.0
     retrieval_time = 0.0
     generation_time = 0.0
+    checkpoints = {}
+    question_source = query_type = intent = ""
+    current_stage = "preprocess"
 
     try:
         # =====================
@@ -2514,6 +2903,7 @@ def answer_question(question, is_subquestion=False):
         # ROUTING
         # =====================
         stage = time.time()
+        current_stage = "routing"
         classification = classify_question(question,include_decomposition=not is_subquestion)
 
         question_source = classification["question_source"]
@@ -2537,6 +2927,7 @@ def answer_question(question, is_subquestion=False):
             and not is_subquestion
         ):
             stage = time.time()
+            trace_event("document_retrieval", reason="general_route")
             answer = answer_general_question(question)
             generation_time = time.time() - stage
 
@@ -2550,6 +2941,7 @@ def answer_question(question, is_subquestion=False):
             return {
                 "answer": answer,
                 "sources": [],
+                "context_checkpoints": {stage: [] for stage in STAGES},
                 "routing_time": routing_time,
                 "rewrite_time": 0.0,
                 "retrieval_time": 0.0,
@@ -2596,6 +2988,7 @@ def answer_question(question, is_subquestion=False):
                 sub_answers = []
                 combined_sub_sources = []
                 sub_ranked_lists = []
+                sub_checkpoints = []
                 seen_sub_contents = set()
 
                 for sub_q in subquestions[:3]:
@@ -2604,6 +2997,8 @@ def answer_question(question, is_subquestion=False):
                         sub_q,
                         is_subquestion=True,
                     )
+
+                    sub_checkpoints.append(sub_res.get("context_checkpoints", {}))
 
                     # Collect the ranked documents returned by each
                     # subquestion's retrieval pipeline.
@@ -2673,6 +3068,14 @@ def answer_question(question, is_subquestion=False):
                     "answer": final_answer,
                     "sources": combined_sub_sources,
                     "retrieval_ranked_docs": merged_ranked_docs if merged_ranked_docs else None,
+                    # Round-robin child evidence rankings; final assesses the child
+                    # evidence actually provided to the subanswer generators.
+                    "context_checkpoints": {
+                        stage: merge_context_units(sub_checkpoints, stage)
+                        for stage in STAGES if sub_checkpoints and all(stage in child for child in sub_checkpoints)
+                    },
+                    "context_evidence_note": "decomposed: round-robin child evidence, not generated subanswers",
+
                     "routing_time": routing_time,
                     "rewrite_time": rewrite_time,
                     "retrieval_time": retrieval_time,
@@ -2735,6 +3138,7 @@ def answer_question(question, is_subquestion=False):
         if should_rewrite:
             print("[REWRITE] Calling Qwen rewrite model...")
 
+            current_stage = "query_rewrite"
             rewritten_query = rewrite_query(question)
 
             if not rewritten_query or not rewritten_query.strip():
@@ -2744,6 +3148,7 @@ def answer_question(question, is_subquestion=False):
                 rewritten_query = rewritten_query.strip()
 
         else:
+            trace_event("query_rewrite", reason="not_required_or_disabled")
             print("[REWRITE] Skipped by routing decision.")
 
         rewrite_time = time.time() - stage
@@ -2769,6 +3174,8 @@ def answer_question(question, is_subquestion=False):
             generated_queries = generate_search_queries(rewritten_query)
             if generated_queries:
                 queries = generated_queries
+        else:
+            trace_event("multi_query", reason="not_required_or_disabled")
 
         if not queries:
             queries = [rewritten_query or question]
@@ -2784,7 +3191,10 @@ def answer_question(question, is_subquestion=False):
                 continue
 
             retriever.search_kwargs["k"] = retrieve_k
-            vector_docs = retriever.invoke(query)
+            current_stage = "dense_retrieval"
+            with trace_span("dense_retrieval", top_k=retrieve_k):
+                vector_docs = retriever.invoke(query)
+                trace_update(candidate_count=len(vector_docs))
 
             bm25_k = max(5, retrieve_k // 2)
             bm25_docs = bm25_search(query, top_k=bm25_k)
@@ -2797,17 +3207,26 @@ def answer_question(question, is_subquestion=False):
 
         # Always initialize before reranking or downstream access.
         combined_docs = list(all_docs)
+        checkpoints["hybrid_rrf"] = context_units(combined_docs)
+        trace_event("hybrid_rrf_checkpoint", status="ok", candidate_count=len(combined_docs),
+                    chunk_ids=trace_chunk_ids(combined_docs))
         print("Vector + BM25 fused documents:", len(combined_docs))
 
         # =====================
         # RERANK
         # =====================
         if ENABLE_RERANKING and combined_docs:
+            current_stage = "reranking"
             combined_docs = rerank_documents(
                 question,
                 combined_docs,
                 top_k=rerank_k,
             )
+        else:
+            trace_event("rerank", reason="disabled_or_no_candidates")
+        checkpoints["reranked"] = context_units(combined_docs)
+        trace_event("reranked_checkpoint", status="ok", candidate_count=len(combined_docs),
+                    chunk_ids=trace_chunk_ids(combined_docs))
 
         if combined_docs:
             print_retrieval_debug(combined_docs)
@@ -2853,6 +3272,8 @@ def answer_question(question, is_subquestion=False):
             print("Using Neighbor & Parent Retrieval")
             combined_docs = expand_neighbor_chunks(combined_docs)
             combined_docs = expand_to_parent_docs(combined_docs)
+        else:
+            trace_event("parent_retrieval", reason="not_required_or_disabled")
 
         retrieval_time = time.time() - stage
         print(f"Retrieval Time: {retrieval_time:.2f} sec")
@@ -2870,6 +3291,7 @@ def answer_question(question, is_subquestion=False):
                 "answer": answer,
                 "sources": [],
                 "retrieval_ranked_docs": [],
+                "context_checkpoints": {**checkpoints, "final_context": []},
                 "routing_time": routing_time,
                 "rewrite_time": rewrite_time,
                 "retrieval_time": retrieval_time,
@@ -2893,7 +3315,7 @@ def answer_question(question, is_subquestion=False):
         print("Context BEFORE compression:", len(original_context))
 
         # Compress only when the context exceeds the threshold
-        if len(context) > 6000:
+        if ENABLE_CONTEXT_COMPRESSION and len(context) > 6000:
             compressed_context = compress_context(question, combined_docs)
 
             # Preserve relevant evidence that compression may have removed
@@ -2904,8 +3326,19 @@ def answer_question(question, is_subquestion=False):
             )
 
             print("Context AFTER compression:", len(context))
+            # Compressed evidence is no longer aligned to source chunks.
+            checkpoints["final_context"] = [
+                x.strip() for x in re.split(r"\n\s*\n", context) if x.strip()
+            ]
+            context_evidence_note = "final context precision uses ordered compressed paragraphs"
         else:
-            print("Context compression skipped; context is within threshold.")
+            trace_event("context_compression", reason="disabled_or_within_threshold")
+            checkpoints["final_context"] = context_units(combined_docs)
+            context_evidence_note = "final context precision uses expanded source chunks"
+            print("Context compression skipped; disabled or within threshold.")
+        trace_event("final_context_checkpoint", status="ok",
+                    unit_count=len(checkpoints["final_context"]), characters=len(context),
+                    chunk_ids=trace_chunk_ids(combined_docs))
             
         # =====================
         # HISTORY
@@ -2961,6 +3394,7 @@ def answer_question(question, is_subquestion=False):
 
         start = time.time()
 
+        current_stage = "answer_generation"
         answer = generate_answer(prompt)
         answer = normalize_answer(answer)
 
@@ -2994,6 +3428,8 @@ def answer_question(question, is_subquestion=False):
             "answer": answer,
             "sources": combined_docs,
             "retrieval_ranked_docs": ranked_docs_for_eval,
+            "context_checkpoints": checkpoints,
+            "context_evidence_note": context_evidence_note,
             "routing_time": routing_time,
             "rewrite_time": rewrite_time,
             "retrieval_time": retrieval_time,
@@ -3012,13 +3448,16 @@ def answer_question(question, is_subquestion=False):
             "answer": "Answer Generation Failed",
             "sources": [],
             "retrieval_ranked_docs": [],
-            "routing_time": 0.0,
-            "rewrite_time": 0.0,
-            "retrieval_time": 0.0,
-            "generation_time": 0.0,
-            "query_type": "",
-            "intent": "",
-            "question_source": "",
+            "routing_time": routing_time,
+            "rewrite_time": rewrite_time,
+            "retrieval_time": retrieval_time,
+            "generation_time": generation_time,
+            "query_type": query_type,
+            "intent": intent,
+            "question_source": question_source,
+            "error_stage": current_stage,
+            "error_type": type(e).__name__,
+            "context_checkpoints": checkpoints,
         }
 
 def normalize_answer(answer):
@@ -3088,6 +3527,7 @@ def extract_query_anchors(question):
 
     return anchors
 
+@traced("coverage_rescue")
 def rescue_missing_evidence(question, docs, max_extra=None):
     """
     Recover relevant chunks from all_chunks when the initial
@@ -3215,6 +3655,7 @@ def rescue_missing_evidence(question, docs, max_extra=None):
 
     return docs + rescued
 
+@traced("neighbor_retrieval")
 def expand_neighbor_chunks(docs):
     """
     Expand selected chunks with adjacent chunks from the same
@@ -3301,6 +3742,7 @@ def detect_section(text):
 
     return "Unknown"
 
+@traced("multi_query")
 @lru_cache(maxsize=512)
 def generate_search_queries(question):
     print("MULTI QUERY CALLED")
@@ -3358,6 +3800,7 @@ def postprocess_answer(answer):
 
     return answer
 
+@traced("decomposition")
 def decompose_question(question):
     prompt = f"""
     Decide whether this question needs multiple retrieval steps.
@@ -3728,6 +4171,7 @@ def _extract_json_object(text: str) -> dict:
             raise
         return json.loads(match.group(0))
 
+@traced("answer_judge")
 def judge_answer(question: str, reference_answer: str, generated_answer: str) -> dict:
     prompt = f"""You are an Expert, Impartial Evaluation Judge for Retrieval-Augmented Generation (RAG) benchmarks.
 
@@ -3789,6 +4233,14 @@ def judge_answer(question: str, reference_answer: str, generated_answer: str) ->
 
     return result
 
+@traced("context_judge")
+def context_judge(prompt):
+    config = TASK_MODELS["llm_judge"]
+    # Do not silently substitute a different evaluator when the primary fails.
+    return _call_openrouter(config.model, prompt, config.temperature,
+                            task="context_judge", attempt="primary")
+
+
 total_response_time = 0
 
 def evaluate():
@@ -3797,8 +4249,9 @@ def evaluate():
     global conversation_summary
     global cost_audit_log
 
-    # Start a clean ledger for this benchmark run.
+    # Start a clean query ledger while preserving the current upload indexing costs.
     cost_audit_log.clear()
+    cost_audit_log.extend(last_index_cost_entries)
     export_cost_audit()
     
     ENABLE_HUMAN_CLARIFICATION = False
@@ -3808,10 +4261,22 @@ def evaluate():
         print("No test questions loaded.")
         return False
 
+    if retriever is None and any(str(x.get("expected_source", "")).upper() == "DOCUMENT" for x in test_questions):
+        print("Upload benchmark documents before running evaluation.")
+        return False
+
+    benchmark_id = uuid.uuid4().hex
+    # Start a cold per-benchmark routing/query cache for reproducible timing.
+    classify_question.cache_clear()
+    classify_question_qwen_fallback.cache_clear()
+    generate_search_queries.cache_clear()
     conversation_summary = ""
     chat_history.clear()
 
     correct = 0
+    judge_errors = 0
+    generation_failures = 0
+    judge_scored = 0
 
     # Keyword-based metrics
     total_keyword_coverage = 0.0
@@ -3841,232 +4306,273 @@ def evaluate():
 
     processed_question_count = 0
     for question_index, item in enumerate(test_questions, start=1):
-        processed_question_count += 1
+        with trace_session("benchmark", benchmark_id=benchmark_id,
+                           question_id=item.get("id", str(question_index)),
+                           question_hash=question_hash(item["question"])) as run:
+            processed_question_count += 1
 
-        print(
-            f"\n[BENCHMARK] Question "
-            f"{question_index}/{len(test_questions)}"
-        )
-        print(f"[BENCHMARK] Question text: {item['question']}")
-        start = time.time()
-        result = answer_question(item["question"])
-        response_time = time.time() - start
+            print(
+                f"\n[BENCHMARK] Question "
+                f"{question_index}/{len(test_questions)}"
+            )
+            print(f"[BENCHMARK] Question text: {item['question']}")
+            start = time.perf_counter()
+            result = answer_question(item["question"])
+            response_time = time.perf_counter() - start
+            trace_update(answer_latency_s=response_time)
 
         
 
-        generated_answer = result["answer"]
-        combined_docs = result["sources"]
+            generated_answer = result["answer"]
+            combined_docs = result["sources"]
 
-        routing_time = result["routing_time"]
-        rewrite_time = result["rewrite_time"]
-        retrieval_time = result["retrieval_time"]
-        generation_time = result["generation_time"]
+            routing_time = result["routing_time"]
+            rewrite_time = result["rewrite_time"]
+            retrieval_time = result["retrieval_time"]
+            generation_time = result["generation_time"]
 
-        query_type = result["query_type"]
-        intent = result["intent"]
-        question_source = result["question_source"]
+            query_type = result["query_type"]
+            intent = result["intent"]
+            question_source = result["question_source"]
 
-        total_response_time += response_time
+            total_response_time += response_time
 
-        print("\nAFTER answer_question()")
-        print(repr(generated_answer))
-
-        chat_history.clear()
-
-        try:
-            print("\nBEFORE JUDGE")
+            print("\nAFTER answer_question()")
             print(repr(generated_answer))
 
-            judge = judge_answer(
-                item["question"],
-                item["reference_answer"],
-                generated_answer
-            )
-        except Exception as e:
-            print("Judge Error:", e)
-            judge = {
-                "accuracy": 0,
-                "completeness": 0,
-                "relevance": 0,
-                "feedback": "Judge failed"
-            }
+            chat_history.clear()
 
-        total_judge_accuracy += judge["accuracy"]
-        total_judge_completeness += judge["completeness"]
-        total_judge_relevance += judge["relevance"]
+            judge_failed = False
+            generation_failed = generated_answer == "Answer Generation Failed"
+            if generation_failed:
+                generation_failures += 1
+            try:
+                if generation_failed:
+                    raise RuntimeError("Pipeline failed; no answer to judge")
+                print("\nBEFORE JUDGE")
+                print(repr(generated_answer))
 
-        print("\n-------------------")
-        print("Question:", item["question"])
-        print("Expected:", item["reference_answer"])
-        print("Actual:", generated_answer)
+                judge = judge_answer(
+                    item["question"],
+                    item["reference_answer"],
+                    generated_answer
+                )
+            except Exception as e:
+                print("Judge Error:", e)
+                judge_failed = True
+                if not generation_failed:
+                    judge_errors += 1
+                judge = {
+                    "accuracy": 0,
+                    "completeness": 0,
+                    "relevance": 0,
+                    "feedback": "Judge failed"
+                }
 
-        print("\nJUDGE SCORES")
-        print("Accuracy:", judge["accuracy"])
-        print("Completeness:", judge["completeness"])
-        print("Relevance:", judge["relevance"])
-        print("Feedback:", judge["feedback"])
+            with trace_span("semantic_context_evaluation"):
+                semantic_metrics = evaluate_context(
+                    item, ({} if question_source.upper() == "GENERAL" else result.get("context_checkpoints", {})), context_judge,
+                    enabled=ENABLE_CONTEXT_EVALUATION,
+                )
+            if not judge_failed:
+                judge_scored += 1
+            total_judge_accuracy += judge["accuracy"]
+            total_judge_completeness += judge["completeness"]
+            total_judge_relevance += judge["relevance"]
 
-        metrics = evaluate_retrieval(
-            item,
-            combined_docs,
-            ranked_docs=result.get("retrieval_ranked_docs"),
-            k=3,
-        )
+            print("\n-------------------")
+            print("Question:", item["question"])
+            print("Expected:", item["reference_answer"])
+            print("Actual:", generated_answer)
 
-        print("\n[RETRIEVAL METRICS CHECK]")
-        print(f"Question index: {question_index}")
-        print(f"Keyword annotations available: {metrics['keyword_annotated']}")
-        print(f"Keyword ranking metrics available: {metrics['keyword_rank_metrics_available']}")
-        print(f"Ground-truth annotations available: {metrics['ground_truth_available']}")
+            print("\nJUDGE SCORES")
+            print("Accuracy:", judge["accuracy"])
+            print("Completeness:", judge["completeness"])
+            print("Relevance:", judge["relevance"])
+            print("Feedback:", judge["feedback"])
 
-        print(f"Keyword Coverage: {metrics['keyword_coverage']}")
-        print(f"Keyword Recall@3: {metrics['keyword_recall_at_k']}")
-        print(f"Keyword MRR@3: {metrics['keyword_mrr']}")
-
-        print(f"Precision@3: {metrics['precision_at_k']}")
-        print(f"Recall@3: {metrics['recall_at_k']}")
-        print(f"MRR@3: {metrics['mrr_at_k']}")
-        print(f"NDCG@3: {metrics['ndcg_at_k']}")
-
-        # KEYWORD COVERAGE — DOCUMENT QUESTIONS ONLY
-        # ============================================================
-
-        is_document_question = (
-            result.get("question_source", "").upper() == "DOCUMENT"
-        )
-
-        if (
-            is_document_question
-            and metrics["keyword_annotated"]
-            and metrics["keyword_coverage"] is not None
-        ):
-            total_keyword_coverage += metrics["keyword_coverage"]
-            keyword_annotated_questions += 1
-
-
-        # KEYWORD RANKING METRICS — DOCUMENT QUESTIONS ONLY
-        # ============================================================
-
-        if (
-            is_document_question
-            and metrics["keyword_rank_metrics_available"]
-            and metrics["keyword_recall_at_k"] is not None
-            and metrics["keyword_mrr"] is not None
-        ):
-            total_keyword_recall_at_k += metrics["keyword_recall_at_k"]
-            total_keyword_mrr += metrics["keyword_mrr"]
-            keyword_ranked_questions += 1
-
-        # Ground-truth document metrics
-        if metrics["ground_truth_available"]:
-
-            total_precision_at_k += (
-                metrics["precision_at_k"]
+            metrics = evaluate_retrieval(
+                item,
+                combined_docs,
+                ranked_docs=result.get("retrieval_ranked_docs"),
+                k=3,
             )
 
-            total_recall_at_k += (
-                metrics["recall_at_k"]
+            print("\n[RETRIEVAL METRICS CHECK]")
+            print(f"Question index: {question_index}")
+            print(f"Keyword annotations available: {metrics['keyword_annotated']}")
+            print(f"Keyword ranking metrics available: {metrics['keyword_rank_metrics_available']}")
+            print(f"Ground-truth annotations available: {metrics['ground_truth_available']}")
+
+            print(f"Keyword Coverage: {metrics['keyword_coverage']}")
+            print(f"Keyword Recall@3: {metrics['keyword_recall_at_k']}")
+            print(f"Keyword MRR@3: {metrics['keyword_mrr']}")
+
+            print(f"Precision@3: {metrics['precision_at_k']}")
+            print(f"Recall@3: {metrics['recall_at_k']}")
+            print(f"MRR@3: {metrics['mrr_at_k']}")
+            print(f"NDCG@3: {metrics['ndcg_at_k']}")
+
+            # KEYWORD COVERAGE — DOCUMENT QUESTIONS ONLY
+            # ============================================================
+
+            is_document_question = (
+                result.get("question_source", "").upper() == "DOCUMENT"
             )
 
-            total_mrr_at_k += (
-                metrics["mrr_at_k"]
-            )
+            if (
+                is_document_question
+                and metrics["keyword_annotated"]
+                and metrics["keyword_coverage"] is not None
+            ):
+                total_keyword_coverage += metrics["keyword_coverage"]
+                keyword_annotated_questions += 1
 
-            total_ndcg_at_k += (
-                metrics["ndcg_at_k"]
-            )
 
-            relevance_annotated_questions += 1
+            # KEYWORD RANKING METRICS — DOCUMENT QUESTIONS ONLY
+            # ============================================================
 
-            print("Keyword Coverage:", metrics["keyword_coverage"])
-            print("Keyword Recall@3:", metrics["keyword_recall_at_k"])
-            print("Keyword MRR@3:", metrics["keyword_mrr"])
+            if (
+                is_document_question
+                and metrics["keyword_rank_metrics_available"]
+                and metrics["keyword_recall_at_k"] is not None
+                and metrics["keyword_mrr"] is not None
+            ):
+                total_keyword_recall_at_k += metrics["keyword_recall_at_k"]
+                total_keyword_mrr += metrics["keyword_mrr"]
+                keyword_ranked_questions += 1
 
-            print("Precision@3:", metrics["precision_at_k"])
-            print("Recall@3:", metrics["recall_at_k"])
-            print("MRR@3:", metrics["mrr_at_k"])
-            print("NDCG@3:", metrics["ndcg_at_k"])
+            # Ground-truth document metrics
+            if metrics["ground_truth_available"]:
 
-        category = item["category"]
+                total_precision_at_k += (
+                    metrics["precision_at_k"]
+                )
 
-        if category not in category_stats:
-            category_stats[category] = {
-                "correct": 0,
-                "recall_hits": 0,
-                "total": 0,
-                "total_time": 0.0,
-                "judge_accuracy": 0,
-                "judge_completeness": 0,
-                "judge_relevance": 0
-            }
+                total_recall_at_k += (
+                    metrics["recall_at_k"]
+                )
 
-        category_stats[category]["total"] += 1
-        category_stats[category]["total_time"] += response_time
-        category_stats[category]["judge_accuracy"] += judge["accuracy"]
-        category_stats[category]["judge_completeness"] += judge["completeness"]
-        category_stats[category]["judge_relevance"] += judge["relevance"]
+                total_mrr_at_k += (
+                    metrics["mrr_at_k"]
+                )
 
-        if (
-            metrics["recall_at_k"] is not None
-            and metrics["recall_at_k"] > 0
-        ):
-            category_stats[category]["recall_hits"] += 1
+                total_ndcg_at_k += (
+                    metrics["ndcg_at_k"]
+                )
 
-        detailed_results.append(
-            {
-                "question": item["question"],
-                "category": category,
-                "expected": item["reference_answer"],
-                "actual": generated_answer,
-                "judge_accuracy": judge["accuracy"],
-                "judge_completeness": judge["completeness"],
-                "judge_relevance": judge["relevance"],
-                "judge_feedback": judge["feedback"],
-                "routing_time": routing_time,
-                "rewrite_time": rewrite_time,
-                "retrieval_time": retrieval_time,
-                "generation_time": generation_time,
-                "response_time": response_time,
-                "predicted_query_type": query_type,
-                "predicted_intent": intent,
-                "predicted_source": question_source,
-                "keyword_coverage": metrics["keyword_coverage"],
-                "keyword_recall_at_k": metrics["keyword_recall_at_k"],
-                "keyword_mrr": metrics["keyword_mrr"],
+                relevance_annotated_questions += 1
 
-                "precision_at_k": metrics["precision_at_k"],
-                "recall_at_k": metrics["recall_at_k"],
-                "mrr_at_k": metrics["mrr_at_k"],
-                "ndcg_at_k": metrics["ndcg_at_k"],
+                print("Keyword Coverage:", metrics["keyword_coverage"])
+                print("Keyword Recall@3:", metrics["keyword_recall_at_k"])
+                print("Keyword MRR@3:", metrics["keyword_mrr"])
 
-                "retrieval_ground_truth_available": (
-                    metrics["ground_truth_available"]
-                ),
-                "retrieved_chunks": [
-                    doc.page_content[:500]
-                    for doc in combined_docs
-                ]
-            }
-        )
+                print("Precision@3:", metrics["precision_at_k"])
+                print("Recall@3:", metrics["recall_at_k"])
+                print("MRR@3:", metrics["mrr_at_k"])
+                print("NDCG@3:", metrics["ndcg_at_k"])
 
-        score = (
-            judge["accuracy"]
-            + judge["completeness"]
-            + judge["relevance"]
-        ) / 30
+            category = item["category"]
 
-        if score >= 0.7:
-            correct += 1
-            category_stats[category]["correct"] += 1
-        else:
-            failed_questions.append(
+            if category not in category_stats:
+                category_stats[category] = {
+                    "correct": 0,
+                    "recall_hits": 0,
+                    "total": 0,
+                    "total_time": 0.0,
+                    "judge_scored": 0,
+                    "judge_accuracy": 0,
+                    "judge_completeness": 0,
+                    "judge_relevance": 0
+                }
+
+            category_stats[category]["total"] += 1
+            category_stats[category]["total_time"] += response_time
+            category_stats[category]["judge_scored"] += int(not judge_failed)
+            category_stats[category]["judge_accuracy"] += judge["accuracy"]
+            category_stats[category]["judge_completeness"] += judge["completeness"]
+            category_stats[category]["judge_relevance"] += judge["relevance"]
+
+            if (
+                metrics["recall_at_k"] is not None
+                and metrics["recall_at_k"] > 0
+            ):
+                category_stats[category]["recall_hits"] += 1
+
+            detailed_results.append(
                 {
                     "question": item["question"],
+                    "question_id": item.get("id", str(question_index)),
+                    "expected_source": item.get("expected_source"),
+                    "trace_id": trace_id(),
+                    "context_evaluation": semantic_metrics,
+                    "context_evidence_note": result.get("context_evidence_note"),
+                    "decomposed": str(result.get("context_evidence_note", "")).startswith("decomposed:"),
+                    "corrected": any(x["name"] == "self_correction" and x["status"] != "skipped"
+                                     for x in run["spans"]) if run else None,
+                    "used_fallback": (
+                        any(x["status"] == "fallback" for x in run["spans"])
+                        or any(x.get("Attempt") == "fallback" for x in run["api_calls"])
+                    ) if run else None,
+                    "category": category,
                     "expected": item["reference_answer"],
                     "actual": generated_answer,
-                    "category": category
+                    "judge_status": "pipeline_error" if generation_failed else ("judge_error" if judge_failed else "scored"),
+                    "error_stage": result.get("error_stage"),
+                    "error_type": result.get("error_type"),
+                    "judge_accuracy": None if judge_failed else judge["accuracy"],
+                    "judge_completeness": None if judge_failed else judge["completeness"],
+                    "judge_relevance": None if judge_failed else judge["relevance"],
+                    "judge_feedback": judge["feedback"],
+                    "routing_time": routing_time,
+                    "rewrite_time": rewrite_time,
+                    "retrieval_time": retrieval_time,
+                    "generation_time": generation_time,
+                    "response_time": response_time,
+                    "predicted_query_type": query_type,
+                    "predicted_intent": intent,
+                    "predicted_source": question_source,
+                    "keyword_coverage": metrics["keyword_coverage"],
+                    "keyword_recall_at_k": metrics["keyword_recall_at_k"],
+                    "keyword_mrr": metrics["keyword_mrr"],
+
+                    "precision_at_k": metrics["precision_at_k"],
+                    "recall_at_k": metrics["recall_at_k"],
+                    "mrr_at_k": metrics["mrr_at_k"],
+                    "ndcg_at_k": metrics["ndcg_at_k"],
+
+                    "retrieval_ground_truth_available": (
+                        metrics["ground_truth_available"]
+                    ),
+                    "retrieved_chunks": [
+                        doc.page_content[:500]
+                        for doc in combined_docs
+                    ]
                 }
             )
+
+            score = (
+                judge["accuracy"]
+                + judge["completeness"]
+                + judge["relevance"]
+            ) / 30
+
+            if not judge_failed and score >= 0.7:
+                correct += 1
+                category_stats[category]["correct"] += 1
+            elif generation_failed or not judge_failed:
+                failed_questions.append(
+                    {
+                        "question": item["question"],
+                        "expected": item["reference_answer"],
+                        "actual": generated_answer,
+                        "category": category
+                    }
+                )
+            if run is not None:
+                run["metadata"].update(answer_latency_s=response_time,
+                                       predicted_source=question_source,
+                                       expected_source=item.get("expected_source"))
     print("\n========== BENCHMARK LOOP CHECK ==========")
     print(f"Questions in dataset: {len(test_questions)}")
     print(f"Questions processed:  {processed_question_count}")
@@ -4132,7 +4638,9 @@ def evaluate():
 
     n = len(test_questions)
 
-    accuracy = (correct / n) * 100
+    # Pipeline failures count as failures; judge errors are unknown.
+    eligible = n - judge_errors
+    accuracy = (correct / eligible) * 100 if eligible else None
 
     # Keyword-based averages
     avg_keyword_coverage = (
@@ -4178,18 +4686,19 @@ def evaluate():
         else None
     )
 
-    print(f"\nAccuracy: {accuracy:.2f}%")
+    print(f"\nAccuracy (excluding judge errors): {accuracy if accuracy is not None else 'N/A'}; denominator={eligible}/{n}")
 
     print("\n========================")
     print("CATEGORY PERFORMANCE")
     print("========================")
 
     for category, stats in category_stats.items():
-        category_accuracy = (stats["correct"] / stats["total"]) * 100
+        cat_eligible = stats["judge_scored"] + sum(1 for row in detailed_results if row["category"] == category and row["judge_status"] == "pipeline_error")
+        category_accuracy = (stats["correct"] / cat_eligible) * 100 if cat_eligible else 0
         avg_time = stats["total_time"] / stats["total"]
-        avg_acc = stats["judge_accuracy"] / stats["total"]
-        avg_comp = stats["judge_completeness"] / stats["total"]
-        avg_rel = stats["judge_relevance"] / stats["total"]
+        avg_acc = stats["judge_accuracy"] / stats["judge_scored"] if stats["judge_scored"] else 0
+        avg_comp = stats["judge_completeness"] / stats["judge_scored"] if stats["judge_scored"] else 0
+        avg_rel = stats["judge_relevance"] / stats["judge_scored"] if stats["judge_scored"] else 0
 
         print(f"\n{category}")
         print(f"Accuracy : {category_accuracy:.2f}%")
@@ -4292,9 +4801,9 @@ def evaluate():
     print("\n========================")
     print("JUDGE PERFORMANCE")
     print("========================")
-    print(f"Average Accuracy Score: {total_judge_accuracy / n:.2f}/10")
-    print(f"Average Completeness Score: {total_judge_completeness / n:.2f}/10")
-    print(f"Average Relevance Score: {total_judge_relevance / n:.2f}/10")
+    print(f"Average Accuracy Score: {total_judge_accuracy / judge_scored if judge_scored else 0:.2f}/10")
+    print(f"Average Completeness Score: {total_judge_completeness / judge_scored if judge_scored else 0:.2f}/10")
+    print(f"Average Relevance Score: {total_judge_relevance / judge_scored if judge_scored else 0:.2f}/10")
 
     avg_response_time = total_response_time / n
 
@@ -4303,8 +4812,49 @@ def evaluate():
     print("========================")
     print(f"Average Response Time: {avg_response_time:.2f} sec")
 
+    semantic_summary = context_summary(detailed_results)
+    matched_context = matched_context_summary(detailed_results)
+    latencies = latency_summary(detailed_results)
+    trace_rows = [row for row in read_traces() if row.get("metadata", {}).get("benchmark_id") == benchmark_id]
     results = {
+        "benchmark_id": benchmark_id,
+        "schema_version": 2,
+        "question_count": n,
+        "accuracy_denominator": eligible,
+        "judge_scored": judge_scored,
+        "judge_errors": judge_errors,
+        "pipeline_failures": generation_failures,
+        "accuracy_definition": "Pipeline failures count as failures; judge errors excluded.",
+        "latency": latencies,
+        "p50_latency": latencies["p50_s"],
+        "p90_latency": latencies["p90_s"],
+        "p95_latency": latencies["p95_s"],
+        "p99_latency": latencies["p99_s"],
+        "latency_by_source": {
+            source: latency_summary([r for r in detailed_results if r["predicted_source"] == source])
+            for source in sorted({r["predicted_source"] for r in detailed_results})
+        },
+        "latency_by_query_type": {
+            kind: latency_summary([r for r in detailed_results if r["predicted_query_type"] == kind])
+            for kind in sorted({r["predicted_query_type"] for r in detailed_results})
+        },
+        "latency_by_execution": {
+            name: latency_summary([r for r in detailed_results if r.get(flag) is True])
+            for name, flag in (("decomposed", "decomposed"), ("corrected", "corrected"), ("fallback", "used_fallback"))
+        },
+        "benchmark_cache_policy": "Cleared routing and query generation caches at benchmark start.",
+        "context_metrics": semantic_summary,
+        "matched_context_metrics": matched_context,
+        "context_precision": semantic_summary["final_context"]["context_precision"],
+        "context_recall": semantic_summary["final_context"]["context_recall"],
+        "context_metric_note": "Fractions 0-1; GENERAL-routed questions have unavailable checkpoint scores. Pipeline failures, missing and failed judgments remain unavailable. Paired comparisons use matched document-routed questions only.",
+        "context_judge_model": TASK_MODELS["llm_judge"].model,
+        "traced_runs": len(trace_rows),
+        "trace_errors": sum(r.get("status") == "error" for r in trace_rows),
+        "trace_file": TRACE_FILE,
         "accuracy": accuracy,
+        "routing_document_expected": sum(str(r.get("expected_source","")).upper()=="DOCUMENT" for r in detailed_results),
+        "routing_document_misses": sum(str(r.get("expected_source","")).upper()=="DOCUMENT" and str(r.get("predicted_source","")).upper()=="GENERAL" for r in detailed_results),
 
         "coverage": (
             avg_keyword_coverage * 100
@@ -4356,17 +4906,24 @@ def evaluate():
             "relevant_sources labels. Keyword metrics are separate proxies."
         ),
         
-        "judge_accuracy": total_judge_accuracy / n,
-        "judge_completeness": total_judge_completeness / n,
-        "judge_relevance": total_judge_relevance / n,
+        "judge_accuracy": total_judge_accuracy / judge_scored if judge_scored else None,
+        "judge_completeness": total_judge_completeness / judge_scored if judge_scored else None,
+        "judge_relevance": total_judge_relevance / judge_scored if judge_scored else None,
         "category_stats": category_stats,
         "failed_questions": failed_questions,
         "detailed_results": detailed_results,
         "average_response_time": avg_response_time,
+        "retrieval_configuration": {
+            "embedding": active_index_identity,
+            "reranker": LOCAL_RERANKER if ACTIVE_RERANKER == "local" else RERANKING_MODELS[ACTIVE_RERANKER].model,
+            "local_fallback_enabled": ENABLE_LOCAL_RERANK_FALLBACK,
+        },
     }
 
-    with open("evaluation_results.json", "w", encoding="utf-8") as f:
+    temp_result = "evaluation_results.json.tmp"
+    with open(temp_result, "w", encoding="utf-8") as f:
         json.dump(results, f, indent=4)
+    os.replace(temp_result, "evaluation_results.json")
     
     # Finalize the cost reports after all benchmark and judge calls.
     export_cost_audit()
@@ -4382,9 +4939,10 @@ def run_evaluation():
 
     return (
         "Evaluation Complete. "
-        "Open dashboard.py and click Load Evaluation."
+        "Open the Evaluation dashboard section and click Refresh, or run python dashboard.py."
     )
 
+@traced("context_compression")
 def compress_context(question, docs):
     context = "\n\n".join(doc.page_content for doc in docs)
     print("=" * 60)
@@ -4420,6 +4978,7 @@ def compress_context(question, docs):
 # CONTEXT COMPRESSION EVIDENCE SAFEGUARD
 # ============================================================
 
+@traced("preserve_evidence")
 def preserve_query_evidence(question, original_context, compressed_context):
     """
     Detect distinctive query terms that disappeared during
@@ -4548,6 +5107,7 @@ def preserve_query_evidence(question, original_context, compressed_context):
         + "\n</restored_source_evidence>"
     )
 
+@traced("query_rewrite")
 def rewrite_query(query):
     history_text = ""
     for q, a in chat_history[-3:]:
@@ -4644,6 +5204,7 @@ def normalize_query(query):
 
     return query
 
+@traced("synthesis")
 def aggregate_answers(question, answers):
     prompt = f"""You are a Multi-Hop Answer Synthesis Specialist.
 
@@ -4668,6 +5229,7 @@ def aggregate_answers(question, answers):
     Synthesized Answer:"""
     return call_llm(task="answer_generation", prompt=prompt)
 
+@traced("conversation_summary")
 def summarize_conversation():
     global chat_history
     global conversation_summary
@@ -4745,6 +5307,7 @@ def print_retrieval_debug(docs):
 
         print(doc.page_content[:200])
  
+@traced("parent_retrieval")
 def expand_to_parent_docs(docs):
     expanded = []
     seen = set()
@@ -4798,7 +5361,7 @@ with gr.Blocks() as demo:
         outputs=status
     )
 
-    chatbot = gr.Chatbot(height=600)
+    chatbot = gr.Chatbot(type="messages", height=600)
 
     msg = gr.Textbox(
         placeholder="Ask a question..."
@@ -4820,6 +5383,17 @@ with gr.Blocks() as demo:
       fn=run_evaluation,
       outputs=status
   )
+
+    from dashboard import render_dashboard
+    def render_space_dashboard():
+        # Benchmarks can contain personal CV/document data. Keep raw questions,
+        # answers and judge feedback off the hosted view unless explicitly enabled.
+        return render_dashboard(show_question_text=os.getenv(
+            "DASHBOARD_SHOW_QUESTION_TEXT", "false").lower() == "true")
+    with gr.Accordion("Evaluation dashboard", open=False):
+        refresh_dashboard = gr.Button("Refresh evaluation")
+        evaluation_view = gr.HTML(value=render_space_dashboard())
+        refresh_dashboard.click(fn=render_space_dashboard, inputs=[], outputs=evaluation_view)
 
 if __name__ == "__main__":
     demo.launch()
