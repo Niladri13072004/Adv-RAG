@@ -47,7 +47,7 @@ Upload your files, ask natural-language questions, and get answers from a hybrid
 
 **Advanced RAG Knowledge Assistant** is an experimental Retrieval-Augmented Generation (RAG) application built with Python and Gradio. It accepts PDF and DOCX uploads, extracts and chunks their text, builds vector and keyword indexes, and uses those indexes to answer document-specific questions.
 
-The pipeline goes beyond a basic *embed → retrieve → generate* flow. It includes a dedicated question classifier, optional query rewriting and decomposition, multi-query retrieval, Reciprocal Rank Fusion (RRF), cross-encoder reranking, evidence-rescue logic, parent/neighbor expansion, long-context compression, and a multi-stage answer-quality pipeline.
+The pipeline goes beyond a basic *embed → retrieve → generate* flow. It includes a dedicated question classifier, optional query rewriting and decomposition, multi-query retrieval, Reciprocal Rank Fusion (RRF), configurable reranking, evidence-rescue logic, parent/neighbor expansion, long-context compression, and a multi-stage answer-quality pipeline.
 
 A separate general-question route prevents ordinary knowledge questions from being forced through document retrieval. For document questions, the generation prompt is designed to stay grounded in retrieved evidence and to return **`Not found in document.`** when the retrieved context does not contain the answer.
 
@@ -58,11 +58,11 @@ A separate general-question route prevents ordinary knowledge questions from bei
 <table>
   <tr>
     <td width="50%"><h3>🔀 Task-based model routing</h3><p>Use different OpenRouter models for answer generation, query expansion, self-evaluation, reflection, verification, correction, and judging. A designated fallback model is configured for task failures.</p></td>
-    <td width="50%"><h3>🧭 Perplexity Decider</h3><p>Classifies question source, type, intent, rewrite need, and decomposition probability through the OpenRouter Decisions API. A Qwen-based classifier is available as a fallback.</p></td>
+    <td width="50%"><h3>🧭 Typesafe Jev</h3><p>Classifies question source, type, intent, rewrite need, and decomposition probability through the OpenRouter Decisions API. A Mistral 5 Nano classifier is available as a fallback.</p></td>
   </tr>
   <tr>
     <td><h3>🔎 Hybrid retrieval</h3><p>Combines dense vector search with BM25 lexical retrieval, then merges ranked results using Reciprocal Rank Fusion.</p></td>
-    <td><h3>🎯 Cross-encoder reranking</h3><p>Reranks candidate chunks with <code>cross-encoder/ms-marco-MiniLM-L-6-v2</code> before selecting answer context.</p></td>
+    <td><h3>🎯 Configurable reranking</h3><p>Choose MongoDB Rerank 3 Lite, Amazon Rerank V1 or a local MiniLM cross-encoder. The local model can take over if a hosted request fails.</p></td>
   </tr>
   <tr>
     <td><h3>🧩 Adaptive retrieval</h3><p>Changes retrieval and reranking depth by query type, generates complementary search queries, and can rescue missing evidence for broad questions.</p></td>
@@ -71,6 +71,10 @@ A separate general-question route prevents ordinary knowledge questions from bei
   <tr>
     <td><h3>✅ Answer-quality pipeline</h3><p>Combines self-evaluation, conditional reflection, bounded self-correction, and answer verification for top-level answers.</p></td>
     <td><h3>📊 Evaluation and cost audit</h3><p>Calculates retrieval and LLM-judge metrics and exports per-call token/cost records plus a model-level cost summary.</p></td>
+  </tr>
+  <tr>
+    <td><h3>🗃️ Reusable vector indexes</h3><p>Choose Qwen3 Embedding 8B or Gemini Embedding 2. Chroma keeps separate indexes for each embedding configuration and document set.</p></td>
+    <td><h3>📈 Evaluation dashboard</h3><p>Compare context precision and recall before and after reranking, review latency percentiles and inspect individual run traces.</p></td>
   </tr>
 </table>
 
@@ -81,12 +85,16 @@ flowchart TD
     A[Upload PDF / DOCX] --> B[Load document text]
     B --> C[Split into chunks + metadata]
     C --> D[Parent-document map]
-    C --> E[Embedding model]
+    C --> E[Embedding model - Qwen3 Embedding 8B or Gemini Embedding 2]
     E --> F[Chroma vector index]
+    F --> AB[Build or reuse by model and corpus fingerprint]
     C --> G[BM25 keyword index]
 
     H[User question] --> I[Normalize + injection cleanup + acronym expansion]
-    I --> J[Perplexity Decider classification]
+    I --> J[Typesafe Jev classification]
+    J -.->|If unavailable| AC[Mistral 5 Nano fallback classification]
+    AC -->|GENERAL| K
+    AC -->|DOCUMENT| L
     J -->|GENERAL| K[General-answer route + conversation memory]
     J -->|DOCUMENT| L{Decomposition needed?}
     L -->|Yes| M[Generate up to 3 subquestions]
@@ -95,17 +103,31 @@ flowchart TD
     L -->|No| P[Optional query rewrite + multi-query expansion]
     P --> Q[Vector search + BM25 search]
     Q --> R[Reciprocal Rank Fusion]
-    R --> S[Cross-encoder reranking]
+    R --> S[MongoDB, Amazon or local cross-encoder reranking]
+    S -->|Hosted reranker fails| AD[Local MiniLM fallback]
     S --> T[Evidence-rescue pass when applicable]
+    AD --> T
     T --> U[Optional neighbor + parent expansion]
-    U --> V{Context over 6000 characters?}
+    U --> V{Compression enabled and context over 6000 characters?}
     V -->|Yes| W[Compress context + preserve query evidence]
     V -->|No| X[Use retrieved context]
     W --> Y[Grounded answer generation]
     X --> Y
     O --> Z[Answer-quality checks]
     Y --> Z
+    Z -.-> AJ[Self-evaluation, conditional reflection and correction, verification]
     Z --> AA[Answer + source labels in Gradio]
+
+    R -.->|Hybrid + RRF| AE[Benchmark context precision and recall]
+    S -.->|Reranked| AE
+    Y -.->|Final context| AE
+    K -.-> AF[Benchmark answer judge]
+    Z -.-> AF
+    AE --> AG[Evaluation dashboard]
+    AF --> AG
+    H -.-> AH[Run traces and stage latency]
+    AH --> AG
+    AH -.-> AI[Per-call and per-model cost reports]
 ```
 
 ### Retrieval building blocks
@@ -115,7 +137,7 @@ flowchart TD
 | **Vector search** | Finds semantically similar chunks through the configured embedding backend and Chroma. |
 | **BM25** | Adds lexical matching for exact terms, phrases, identifiers, and technical vocabulary. |
 | **Reciprocal Rank Fusion (RRF)** | Merges the vector and BM25 ranked lists into a combined candidate ranking. |
-| **Cross-encoder reranker** | Re-scores question–chunk pairs and promotes the most relevant candidates. |
+| **Configurable reranker** | Re-scores question–chunk pairs and promotes the most relevant candidates. |
 | **Multi-query retrieval** | Generates up to three complementary search queries when enabled and a sufficiently large chunk set exists. |
 | **Evidence rescue** | Searches for additional evidence for document questions classified as spanning, holistic, or reasoning. |
 | **Parent and neighbor expansion** | Restores broader surrounding context for holistic, spanning, and analysis requests. |
@@ -128,9 +150,9 @@ flowchart TD
 3. **Select a route.** General questions use the conversational answer path. Document questions require a built knowledge base.
 4. **Decompose when appropriate.** If enabled and the classifier's decomposition probability meets the configured threshold, the question can be split into at most three subquestions. Their answers and retrieval rankings are combined for final synthesis.
 5. **Rewrite and expand the search.** The query may be rewritten; multi-query mode may create up to three search variants.
-6. **Retrieve and rank.** Each query runs vector and BM25 retrieval. RRF fuses the results, and the cross-encoder can rerank the combined candidates.
+6. **Retrieve and rank.** Each query runs vector and BM25 retrieval. RRF fuses the results, and the selected model can rerank the combined candidates.
 7. **Recover and expand evidence.** For selected broad query types, the pipeline can retrieve additional evidence and expand to neighboring chunks or parent documents.
-8. **Prepare answer context.** If the context exceeds 6,000 characters, compression runs and a preservation step attempts to retain query-relevant evidence.
+8. **Prepare answer context.** If compression is enabled and the context exceeds 6,000 characters, compression runs and a preservation step attempts to retain query-relevant evidence.
 9. **Generate and check the answer.** The answer-generation prompt requests a direct, context-grounded answer. Self-evaluation runs first; reflection is conditional on detected uncertainty or quality concerns; self-correction is triggered when needed; verification checks support against the context.
 10. **Return the response.** The Gradio chat displays the answer and, for document answers, source filenames and page labels when available.
 
@@ -144,28 +166,60 @@ flowchart TD
 | `should_rewrite` | Whether rewriting is likely to improve retrieval |
 | `decomposition_probability` | Probability returned by the Decider; threshold defaults to `0.80` |
 
+### Adaptive retrieval depth
+
+| Query type | Dense candidates per search | BM25 candidates | Reranker limit |
+|---|---:|---:|---:|
+| Definition or numerical | 10 | 5 | 3 |
+| Factual | 12 | 6 | 3 |
+| Concept or reasoning | 15 | 7 | 5 |
+| Spanning | 18 | 9 | 6 |
+| Holistic | 20 | 10 | 8 |
+
 ## 🧠 Model routing
 
-The source configures model selection by task rather than using one model for every operation. These are the model IDs in the supplied `TASK_MODELS` mapping; access and availability depend on the relevant API account and model provider.
+The question classifier uses `DECIDER_MODEL`. The chat tasks below use `TASK_MODELS`, with a shared fallback configured through `TASK_FALLBACKS`.
 
 | Task | Configured model | Purpose |
 |---|---|---|
-| Question classification | `perplexity/pplx-decider-flash-v1.2` | Dedicated Decider API call for question source, query type, intent, rewrite decision, and decomposition probability |
-| General routing / fallback classification | `qwen/qwen3.7-flash` | Standard task route and Qwen-based classification fallback |
-| Query rewriting | `qwen/qwen3.7-flash` | Rewrites a query when the classifier indicates that rewriting should help |
-| Conversation summary | `qwen/qwen3.7-flash` | Summarizes older conversation turns |
-| Multi-query generation | `deepseek/deepseek-v4.1-flash` | Generates complementary search queries |
-| Subquestion generation | `qwen/qwen3.7-flash` | Produces a maximum of three focused subquestions |
-| Answer generation | `openai/gpt-6-luna` | Generates answers for document and general-question paths |
-| Context compression | `qwen/qwen3.7-flash` | Compresses long retrieved context |
+| Question classification | `typesafe/jev-1.16` | Dedicated Decider API call for question source, query type, intent, rewrite decision, and decomposition probability |
+| General routing / fallback classification | `mistralai/mistral-5-nano` | Backup classification and optional ambiguity detection |
+| Query rewriting | `z-ai/glm-5.3-flash` | Rewrites a query when the classifier indicates that rewriting should help |
+| Conversation summary | `mistralai/mistral-5-flash` | Summarizes older conversation turns |
+| Multi-query generation | `deepseek/deepseek-v4.1-flash-1214` | Generates complementary search queries |
+| Subquestion generation | `mistralai/mistral-5-nano` | Produces a maximum of three focused subquestions |
+| Answer generation | `deepseek/deepseek-v4.1-flash-1214` | Generates answers for document and general-question paths |
+| Context compression | `mistralai/mistral-5-flash` | Compresses long retrieved context |
 | Self-evaluation | `anthropic/claude-haiku-5.5` | Checks grounded support, completeness, and confidence |
 | Self-reflection | `anthropic/claude-haiku-5.5` | Critiques answers when the initial evaluation suggests a problem |
-| Answer verification | `xiaomi/mimo-v2.6-flash` | Checks whether the answer is supported by the retrieved context |
-| Self-correction | `deepseek/deepseek-v4.1-flash-1017` | Revises an answer when evaluation or verification triggers correction |
-| LLM judge | `deepseek/deepseek-v4.1-flash` | Scores benchmark answers for accuracy, completeness, and relevance |
+| Answer verification | `minimax/minimax-m3.1-flash` | Checks whether the answer is supported by the retrieved context |
+| Self-correction | `anthropic/claude-haiku-5.5` | Revises an answer when evaluation or verification triggers correction |
+| LLM judge | `deepseek/deepseek-v4.1-flash-1214` | Scores benchmark answers and supplies the separate context judge |
 | Fallback for configured tasks | `nvidia/nemotron-3.5-super-vl:free` | Designated OpenRouter fallback when a task's primary call fails |
 
 The model configuration is centralized in `TASK_MODELS`, with `TASK_FALLBACKS` defining the fallback chain. Change model IDs there to experiment with quality, latency, reliability, or cost. The Decider uses its separate Decisions API route rather than the normal chat-completions path.
+
+The context judge uses the primary judge model only. Query rewriting uses GLM through OpenRouter without a fixed upstream provider. The cost trace shows which provider handled each request.
+
+### Embedding and reranking models
+
+Set these options independently of the chat models. Restart the app after changing them and upload the files again.
+
+| Setting | Model | Backend | Role |
+|---|---|---|---|
+| `ACTIVE_EMBEDDING=qwen` **(default)** | Qwen3 Embedding 8B · `qwen/qwen3-embedding-8b` | OpenRouter | 4,096 dimensions with a retrieval instruction on queries only |
+| `ACTIVE_EMBEDDING=gemini` | Gemini Embedding 2 · `gemini-embedding-2` | Google via LangChain | 768 dimensions |
+| `ACTIVE_RERANKER=mongodb` **(default)** | MongoDB Rerank 3 Lite · `mongodb/rerank-3-lite` | OpenRouter | Score and reorder candidate chunks |
+| `ACTIVE_RERANKER=amazon` | Amazon Rerank V1 · `amazon/rerank-v1` | OpenRouter | Alternative hosted reranker |
+| `ACTIVE_RERANKER=local` | `cross-encoder/ms-marco-MiniLM-L-6-v2` | Sentence Transformers | Local reranking or fallback |
+
+The app checks vector counts and dimensions. It also checks reranking indices and scores before reordering the original documents, preserving source metadata. If a hosted reranker fails or returns invalid results, the local cross-encoder takes over when enabled. The first local run may need to download weights.
+
+### Index reuse
+
+Chroma stores each index under `chroma_db/<model_hash>/<corpus_hash>/`. The first hash covers the embedding provider, model, dimensions, query instruction, chunking and rewrite settings. The second covers the ordered chunk text and metadata. A matching `index_manifest.json` and complete chunk ID set allow reuse.
+
+Changing only the reranker can reuse the same vectors. Switching embeddings selects a separate index and leaves earlier collections intact. A missing manifest is normal on the first upload. Look for `[INDEX] Built` or `[INDEX] Reusing` in the console.
 
 ## 🧰 Technology stack
 
@@ -176,19 +230,22 @@ The model configuration is centralized in `TASK_MODELS`, with `TASK_FALLBACKS` d
 | Chunking | LangChain `MarkdownTextSplitter`; configured chunk size `1000`, overlap `200` |
 | Vector store | Chroma via `langchain-chroma` |
 | Keyword retrieval | `rank-bm25` / `BM25Okapi` |
-| Reranking | Sentence Transformers `CrossEncoder` with `cross-encoder/ms-marco-MiniLM-L-6-v2` |
+| Reranking | OpenRouter rerank API or Sentence Transformers `CrossEncoder` with `cross-encoder/ms-marco-MiniLM-L-6-v2` |
 | LLM calls | OpenAI-compatible client configured for OpenRouter |
-| Classification | Perplexity Decider endpoint through OpenRouter |
-| Alternate embedding options still in the conflicted source | Hugging Face `BAAI/bge-small-en-v1.5` **or** Google `gemini-embedding-2` with 768 output dimensions |
+| Classification | Typesafe Jev endpoint through OpenRouter |
+| Embeddings | Qwen3 Embedding 8B via OpenRouter or Gemini Embedding 2 via Google and LangChain |
+| Observability | JSONL traces, context metrics, latency percentiles and a Gradio evaluation dashboard |
 | Utilities | `python-dotenv`, `requests`, JSON/CSV reporting, Python logging via console output |
 
-> **Embedding setup needs a deliberate choice.** The uploaded `main.py` contains both a Hugging Face embedding branch and a Gemini embedding branch inside unresolved merge conflicts. Keep one implementation, ensure its imports and API configuration are consistent, and use the same backend when creating and querying the Chroma index.
+> **Index compatibility.** Use the same embedding configuration for ingestion and search. Changing the reranker alone leaves the vector space unchanged.
 
 ## 🗂️ Project structure
 
 ```text
 project-root/
 ├── main.py                       # Gradio UI, RAG pipeline, model routing and evaluation
+├── rag_observability.py          # Traces, latency summaries and context metrics
+├── dashboard.py                  # Embedded and standalone evaluation dashboard
 ├── README.md                     # Project documentation
 ├── requirements.txt              # Python dependencies
 ├── .env.example                  # Environment-variable template, if included in the repository
@@ -197,13 +254,15 @@ project-root/
 ├── src/
 │   └── config.py                 # Loads API configuration used by main.py
 ├── test.json                     # Evaluation dataset (create this for benchmarking)
-├── chroma_db/                    # Local Chroma data directory in the newer code branch
+├── chroma_db/                    # Persistent indexes by model and corpus
+│   └── <model_hash>/<corpus_hash>/index_manifest.json
+├── rag_traces.jsonl              # Per-run trace records
 ├── evaluation_results.json       # Generated benchmark report
 ├── openrouter_per_llm_cost_trace.csv   # Per-call token and cost trace
 └── openrouter_per_llm_cost_summary.csv # Aggregated usage/cost by actual model
 ```
 
-Generated files and local data directories may not exist until you run the relevant workflows. The standalone `dashboard.py` mentioned by a status message in `main.py` is **not present in the supplied project snapshot**; the JSON and CSV reports can be inspected directly.
+Generated files and local data directories may not exist until you run the relevant workflows. Open **Evaluation dashboard** in Gradio to inspect the latest results.
 
 ## ⚙️ Setup
 
@@ -248,42 +307,48 @@ python -m pip install --upgrade pip
 pip install -r requirements.txt
 ```
 
-If `requirements.txt` is missing or stale, reconcile it with the imports in `main.py` after resolving the merge conflicts. The exact dependency set depends on which embedding implementation you keep.
+On Windows, use `py -3.11 -m venv .venv` if the default Python interpreter cannot install the pinned dependencies.
 
 ### 5. Configure environment variables
 
 Create a `.env` file in the project root (copy `.env.example` if the repository includes one) and set the keys used by the selected configuration:
 
 ```dotenv
-OPENROUTER_API_KEY=your_openrouter_api_key
-GEMINI_API_KEY=your_gemini_api_key  # needed only if using Gemini embeddings
+OPENROUTER_API_KEY=replace_with_your_key
+GEMINI_API_KEY=
+ACTIVE_EMBEDDING=qwen
+ACTIVE_RERANKER=mongodb
+ENABLE_LOCAL_RERANK_FALLBACK=true
+EMBEDDING_BATCH_SIZE=32
+RETRIEVAL_API_TIMEOUT=30
+CHROMA_INDEX_ROOT=chroma_db
+GEMINI_EMBEDDING_USD_PER_M=0.20
+ENABLE_RAG_TRACING=true
+RAG_TRACE_FILE=rag_traces.jsonl
+ENABLE_CONTEXT_EVALUATION=true
+CONTEXT_EVAL_MAX_CHARS=180000
+DASHBOARD_SHOW_QUESTION_TEXT=false
 ```
 
 `src/config.py` imports `OPENROUTER_API_KEY` and `GEMINI_API_KEY`. Ensure that `src/config.py` loads `.env` before reading those values, or export the variables in your shell before starting Python. Never commit real API keys or include them in screenshots, benchmark files, or issue reports.
 
-### 6. Resolve source conflicts before launch
-
-Before running the app, search `main.py` for all three merge markers:
-
-```text
-
-Resolve each conflicted section and run a syntax check:
+### 6. Check the application modules
 
 ```bash
-python -m py_compile main.py
+python -m py_compile main.py rag_observability.py dashboard.py
 ```
 
-Continue only when this command completes without a `SyntaxError`. The current uploaded source does not pass this check because the merge markers remain in the file.
+Use matching versions of the three modules. The benchmark imports `matched_context_summary` from `rag_observability.py`.
 
 ## ▶️ Launch the app
 
-Once the source conflicts are resolved and dependencies are installed:
+After installing dependencies and configuring the API keys, run the following command from the project root.
 
 ```bash
 python main.py
 ```
 
-Open the local URL printed by Gradio. The app is configured to use port `7860` by default in one of the `demo.launch()` variants, while hosting environments may provide a `PORT` environment variable. If you are deploying to a hosted environment, verify the final launch configuration after resolving the conflict.
+Open the local URL printed by Gradio. The app starts with `demo.launch()`.
 
 ## 💬 Use the assistant
 
@@ -308,7 +373,7 @@ For document questions, the assistant is instructed to avoid unsupported additio
 
 ## 📊 Evaluation and benchmarking
 
-`main.py` includes a benchmark runner that loads **`test.json` from the current working directory**. The Gradio **Run Evaluation** button invokes this evaluation path. Load the source documents into the app before running the benchmark; otherwise document questions may be answered with the “Please upload documents first.” response and the resulting retrieval measurements will not be meaningful.
+`main.py` includes a benchmark runner that loads **`test.json` from the current working directory**. The Gradio **Run Evaluation** button invokes this evaluation path. Upload the source documents before starting. The runner checks for a loaded retriever when the dataset contains questions labeled `DOCUMENT`. It clears the classification and search-query caches at the start of each benchmark.
 
 ### Test dataset format
 
@@ -320,6 +385,9 @@ The dataset must be a **JSON array**, not CSV. Each item requires `question`, `r
     "question": "What is the purpose of the cooling system?",
     "reference_answer": "The cooling system removes excess heat from the process.",
     "category": "concept",
+    "id": "D01",
+    "expected_source": "DOCUMENT",
+    "reference_claims": ["The cooling system removes excess heat from the process."],
     "keywords": ["cooling system", "excess heat", "process"],
     "relevant_sources": [
       {"filename": "engineering-manual.pdf", "page": 3},
@@ -343,22 +411,27 @@ The dataset must be a **JSON array**, not CSV. Each item requires `question`, `r
 - `question`: the exact test question sent to the system.
 - `reference_answer`: the answer used by the LLM judge as the benchmark reference.
 - `category`: a grouping label used for category-level statistics. Labels such as `factual`, `definition`, `concept`, `numerical`, `spanning`, `holistic`, and `reasoning` are useful.
+- `id` identifies a question across runs.
+- `expected_source` records the expected `DOCUMENT` or `GENERAL` route.
+- `reference_claims` optionally lists individual facts for context recall. Otherwise the judge extracts them from the reference answer.
 - `keywords`: optional terms used for keyword-based coverage and ranking proxies. They are matched as case-insensitive substrings in retrieved text.
 - `relevant_sources`: optional ground-truth source annotations. Each `filename` should match the uploaded file's basename. `page` uses **one-based page numbers**; set `page` to `null` (or omit the page value) to mark the entire file as relevant.
 
 Example for a document-level annotation where the entire file is relevant:
 
 ```json
-"relevant_sources": [
-  {"filename": "engineering-manual.pdf", "page": null}
-]
+{
+  "relevant_sources": [
+    {"filename": "engineering-manual.pdf", "page": null}
+  ]
+}
 ```
 
 ### Metrics produced
 
 | Metric | What it measures | Annotation required |
 |---|---|---|
-| LLM-judge pass rate (`accuracy` in the results JSON) | Percentage of questions whose mean judge score—accuracy, completeness, and relevance—is at least 7/10 | `reference_answer` |
+| LLM-judge pass rate (`accuracy` in the results JSON) | Percentage with a mean judge score of at least 7/10 across accuracy, completeness and relevance. Pipeline failures count as misses. Judge errors are excluded | `reference_answer` |
 | Judge accuracy | Mean answer-accuracy score from 0–10 | `reference_answer` |
 | Judge completeness | Mean answer-completeness score from 0–10 | `reference_answer` |
 | Judge relevance | Mean answer-relevance score from 0–10 | `reference_answer` |
@@ -370,10 +443,31 @@ Example for a document-level annotation where the entire file is relevant:
 | MRR@3 | Reciprocal rank of the first relevant source in the top three | `relevant_sources` |
 | NDCG@3 | Ranking quality of the top three using binary source relevance | `relevant_sources` |
 | Average response time | End-to-end time measured for each evaluated question | None |
+| P50, P90, P95 and P99 latency | Median and tail answer times, also grouped by predicted route, query type and execution path | None |
+| Context precision | Rank-aware relevance of evidence at each checkpoint | Reference answer or claims |
+| Context recall | Fraction of reference claims supported by evidence | Reference answer or claims |
+| Routing | Expected versus predicted route and document questions routed to general answers | `expected_source` |
+| Traced runs and trace errors | Benchmark traces recorded and runs marked as errors | Tracing enabled |
+| Pipeline failures and judge errors | Distinguishes answer generation failures from scoring errors | None |
 | Category statistics | Per-category pass rate, time, and judge scores | `category` |
 | Failed-question report | Questions below the judge pass threshold, with expected and generated answers | `reference_answer` |
 
 **Metric interpretation:** keyword metrics are useful proxies, but they do not replace source-level relevance labels. Standard Precision/Recall/MRR/NDCG require `relevant_sources`; questions without the applicable annotations are excluded from those metric averages. The default ranking cutoff is **K = 3**.
+
+The source ranking is captured after evidence rescue and before parent expansion. Multiple chunks from one labeled page count once. With a single relevant page ranked first, Precision@3 is **33.33%** because the denominator stays at three. Recall@3 and MRR@3 can both be perfect.
+
+### Context precision and recall
+
+The context judge evaluates three checkpoints, `hybrid_rrf` after fusion, `reranked` before evidence rescue and `final_context` after context preparation.
+
+- **Context precision** averages precision at each rank marked relevant. It rewards placing useful evidence early.
+- **Context recall** measures the fraction of reference claims supported by the evidence at that checkpoint.
+- **Matched comparisons** use `matched_context_metrics` to compare fusion and reranking on the same questions. Check the evaluated counts before comparing averages. General routes and unavailable judgments have no checkpoint score.
+- **Unanswerable questions** need a separate check that the assistant correctly abstained. A high context score alone cannot establish that a fact is absent from a document.
+
+Set `ENABLE_CONTEXT_EVALUATION=false` to skip the extra semantic judging calls. This setting is independent of answer verification.
+
+Answer latency excludes the separate benchmark judging calls. Inspect `latency_by_source`, `latency_by_query_type` and `latency_by_execution` for breakdowns.
 
 ### Evaluation output
 
@@ -387,20 +481,49 @@ The report contains aggregate scores, keyword and source-level retrieval metrics
 
 The evaluation runner also exports the LLM usage audit files described in the next section. Results are based on the model outputs and labels in that run; an LLM judge is a useful evaluation signal, not a substitute for manual validation or a gold-standard human review.
 
+### Evaluation dashboard
+
+Expand **Evaluation dashboard** in Gradio and click **Refresh evaluation** after the run. Alternatively, run `python dashboard.py` locally. Use `benchmark_id` to filter `rag_traces.jsonl`, then match each result’s `trace_id` to its stage timings, skipped steps, errors and fallback events.
+
+### Example benchmark results
+
+One seven-question run used a five-chunk CV, Qwen3 Embedding 8B and MongoDB Rerank 3 Lite. Four questions targeted the CV, including one unanswerable question. Three tested general knowledge or reasoning.
+
+| Measure | Observed result |
+|---|---:|
+| Judge pass rate | 7/7 |
+| Expected routes matched | 7/7 |
+| Pipeline failures / answer judge errors | 0 / 0 |
+| Keyword coverage and Recall@3 | 100% each on 3 labeled questions |
+| Source Precision@3 / Recall@3 | 33.33% / 100% on 4 labeled questions |
+| Source MRR@3 / NDCG@3 | 1.00 / 1.00 |
+| Mean answer latency / P50 | 9.83 s / 10.91 s |
+| Mean document / general latency | 15.44 s / 2.35 s |
+| Traced runs / trace errors | 7 / 0 |
+| Recorded cost across 48 calls | $0.00469827 |
+
+| Context checkpoint | Scored questions | Precision | Recall |
+|---|---:|---:|---:|
+| Hybrid + RRF | 3 | 94.44% | 100% |
+| Reranked | 4 | 100% | 100% |
+| Final context | 4 | 100% | 100% |
+
+One hybrid checkpoint judgment failed. On the **three matched questions**, precision rose from 94.44% to 100% after reranking and recall stayed at 100%. This small run checks the pipeline on one CV. It cannot predict performance on larger collections or isolate how much time routing saves.
+
 ## 💸 LLM cost tracking
 
-The OpenRouter call wrapper records token usage and reported request cost when available. The Decider's successful Decisions API requests are also added to the audit ledger. The reports are regenerated as calls are recorded, helping preserve partial benchmark traces if a run is interrupted.
+The OpenRouter call wrapper records token usage and reported request cost when available. The ledger also includes Decisions API calls, document and query embeddings, reranking and benchmark judging. The reports are regenerated as calls are recorded, helping preserve partial benchmark traces if a run is interrupted.
 
 ### Generated reports
 
 | File | Contents |
 |---|---|
-| `openrouter_per_llm_cost_trace.csv` | One row per recorded successful call, including timestamp, task, primary/fallback attempt, configured and actual model, provider, input/output/total tokens, reported cost, cost availability, and request ID |
+| `openrouter_per_llm_cost_trace.csv` | One row per recorded call, including timestamp, task, primary/fallback attempt, configured and actual model, provider, input/output/total tokens, reported cost, cost availability, request ID, search units, estimates, latency and trace identifiers where available |
 | `openrouter_per_llm_cost_summary.csv` | Aggregated call counts, token totals, known cumulative cost, and counts of calls with or without reported cost, grouped by actual model |
 
 The console log also reports task, model, token usage, cost when returned by the API, and pipeline-stage timings such as routing, rewriting, retrieval, generation, self-evaluation, reflection, correction, and verification.
 
-> **Cost caveat:** the totals represent costs reported by the API for the calls captured in the current in-memory audit ledger. If a provider response omits cost metadata, that call is counted as missing cost rather than silently assigned a guessed price. A benchmark run clears the ledger at its start, so the generated CSVs reflect that run's calls rather than a permanent lifetime billing history.
+> **Cost caveat.** Reported API costs and estimates are tracked separately. Local reranking records zero API cost. Gemini estimates use about four characters per token and the configured rate in `GEMINI_EMBEDDING_USD_PER_M`. A benchmark resets the ledger and retains indexing entries from the latest upload. Archive the reports before the next run.
 
 ## 🎛️ Feature flags
 
@@ -408,16 +531,16 @@ The following values are configured near the top of `main.py` in the supplied so
 
 | Flag | Current value | Effect / notes |
 |---|---:|---|
-| `DECIDER_ENABLED` | `True` | Enables the dedicated Decider-based question classifier; the Qwen classifier is the fallback route. |
+| `DECIDER_ENABLED` | `True` | Enables the dedicated Decider-based question classifier; the Mistral classifier is the fallback route. |
 | `DECIDER_DECOMPOSITION_THRESHOLD` | `0.80` | Probability threshold used to decide whether decomposition is needed. |
 | `ENABLE_REWRITING` | `False` | Rewrites every uploaded chunk before indexing when enabled; this can add upload latency and LLM cost. |
 | `ENABLE_QUERY_REWRITE` | `True` | Allows query rewriting when the classifier indicates it is useful. |
 | `ENABLE_GENERAL_ROUTING` | `True` | Routes general questions to the general-answer path. |
 | `ENABLE_SUBQUESTION_DECOMPOSITION` | `True` | Allows complex questions to be split into subquestions. |
 | `ENABLE_MULTI_QUERY` | `True` | Enables multi-query retrieval when its runtime conditions are met. |
-| `ENABLE_RERANKING` | `True` | Applies cross-encoder reranking to retrieved candidates. |
+| `ENABLE_RERANKING` | `True` | Applies the selected reranker to retrieved candidates. |
 | `ENABLE_PARENT_RETRIEVAL` | `True` | Enables neighbor and parent-document expansion for selected query types/intents. |
-| `ENABLE_CONTEXT_COMPRESSION` | `True` | Declared in the source; the current answer path checks context length before compressing, but this flag is not wired into that branch in the supplied snapshot. |
+| `ENABLE_CONTEXT_COMPRESSION` | `True` | Compresses contexts longer than 6,000 characters when enabled. |
 | `ENABLE_HUMAN_CLARIFICATION` | `False` | Enables ambiguity detection and a clarification question before answering. Evaluation turns this off. |
 | `ENABLE_SELF_EVALUATION` | `True` | Checks grounded support, completeness, confidence, and feedback. |
 | `ENABLE_SELF_REFLECTION` | `True` | Runs conditionally if the initial evaluation indicates uncertainty or a quality issue. |
@@ -430,16 +553,15 @@ Tune one or a small number of flags at a time and rerun the same labelled datase
 
 - **Conversation memory is in-process.** General answers use recent history and a conversation summary. When the history grows to ten or more turns, the code summarizes older turns and retains a small recent window. Restarting the process clears this in-memory chat state.
 - **Question and search-query caches are bounded.** The classifier uses an LRU cache with a maximum of 256 entries, and generated search queries use a cache with a maximum of 512 entries. The document-upload path clears these caches.
-- **The current upload path rebuilds the active indexes.** Processing a new upload resets active retrieval state and attempts to remove an existing `chroma_db` directory before building the new index. Do not treat this as a multi-user, durable document store without changing the lifecycle and persistence logic.
-- **Embedding implementation is unresolved in the supplied file.** Use exactly one embedding backend and align the installed package, initialization code, API key, and Chroma index configuration.
-- **The context-compression flag is not currently a reliable switch.** In the supplied code, compression is triggered by the 6,000-character threshold; the `ENABLE_CONTEXT_COMPRESSION` variable is declared but not consulted in that branch.
-- **The README is not a source-code repair.** Remove merge markers and test imports, client initialization, document ingestion, one question, a small benchmark, and cost export before treating the application as deployable.
+- **Index reuse is model-aware.** Uploading a new set changes the active retrieval state. Stored collections for other configurations remain on disk.
+- **Tracing and context evaluation are independent.** Set `ENABLE_RAG_TRACING` and `ENABLE_CONTEXT_EVALUATION` separately. Context judging adds model calls to a benchmark.
+- **Chat requests** use a 30-second SDK timeout and zero SDK retries. Self-evaluation and verification request up to 1,024 completion tokens each.
 
 ## 🛠️ Troubleshooting
 
-### `SyntaxError` pointing at `>>>>>>>` or another merge marker
+### The verifier returns empty content
 
-This is caused by unresolved Git merge-conflict text in `main.py`. Resolve every conflict and run `python -m py_compile main.py` before attempting to launch Gradio.
+Check the finish reason and reasoning token count. A response can exhaust the completion limit before producing visible JSON. Check the cost trace for a fallback attempt.
 
 ### `OPENROUTER_API_KEY` is missing
 
@@ -447,11 +569,11 @@ Set `OPENROUTER_API_KEY` in the shell or in `.env`, and verify that `src/config.
 
 ### Gemini embedding authentication fails
 
-This applies only if you keep the `GoogleGenerativeAIEmbeddings` implementation. Set `GEMINI_API_KEY` (or the supported Google API key variable in the embedding initialization) and verify that the Gemini embedding model is available to your account. If you choose the Hugging Face embedding alternative, remove the Gemini implementation and its conflicting lines instead.
+Set `GEMINI_API_KEY` when using `ACTIVE_EMBEDDING=gemini`. Restart the app and upload your files again.
 
 ### Chroma or embedding dimensions do not match
 
-Choose one embedding backend consistently. If you change embedding models or dimensions, rebuild the collection rather than querying vectors created by a different embedding model. The current upload path removes and rebuilds the local `chroma_db` directory when it reaches that initialization step.
+Check the active model, vector dimensions and manifest. A missing manifest is normal on first upload. Look for `[INDEX] Built` or `[INDEX] Reusing` in the terminal.
 
 ### The assistant says “Please upload documents first.”
 
@@ -470,10 +592,11 @@ The cost trace relies on usage metadata returned by the provider. A call can be 
 
 ### The evaluation message refers to `dashboard.py`
 
-The supplied project snapshot does not include that file. Open `evaluation_results.json` and the two cost CSVs directly, or implement a dashboard that consumes those outputs.
+Ensure `dashboard.py` is alongside `main.py` and exports `render_dashboard`. Refresh the dashboard after evaluation and verify that `evaluation_results.json` exists in the working directory.
 
 ## 🔐 Security and privacy
 
+- The embedded dashboard hides question text by default. Review standalone reports, traces, console logs and local indexes for sensitive data before sharing.
 - Keep `.env` out of version control and never paste API keys into code, screenshots, logs shared publicly, or benchmark datasets.
 - Uploaded content is processed by the application, but the configured embedding provider and LLM APIs may receive document text, retrieved passages, questions, and prompts. **Do not describe this setup as fully local or private by default.** Review the data-handling terms of the providers you enable before uploading sensitive documents.
 - `main.py` contains prompt-injection cleanup and grounded-generation instructions, but these are defense-in-depth measures, not a guarantee against prompt injection or incorrect answers.
@@ -481,12 +604,9 @@ The supplied project snapshot does not include that file. Open `evaluation_resul
 
 ## 🗺️ Roadmap
 
-- [ ] Resolve and remove all merge-conflict markers; consolidate client and embedding initialization.
 - [ ] Add automated smoke tests for document ingestion, each retrieval stage, answer checks, and evaluation outputs.
-- [ ] Wire `ENABLE_CONTEXT_COMPRESSION` into the actual compression branch.
-- [ ] Add persistent, user-isolated knowledge-base management rather than replacing the active local store on every upload.
+- [ ] Isolate active indexes and conversation memory by user session.
 - [ ] Add clickable citations with document and page references.
-- [ ] Build a dashboard for `evaluation_results.json` and per-model cost reports.
 - [ ] Add benchmark configuration for retrieval depth, reranking, compression, and model ablations.
 - [ ] Add streaming responses and clearer stage-by-stage progress in the Gradio UI.
 - [ ] Add deployment documentation and a verified Docker configuration.
